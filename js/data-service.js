@@ -1,8 +1,10 @@
 // ==========================================================================
-// Simple CRM — 2-Way Realtime Data Service & 10-Second Auto-Save Engine
-// - Đã gỡ bỏ hoàn toàn dữ liệu mẫu (Khởi chạy sạch 100% cho dữ liệu thật)
-// - Tự động lưu định kỳ 10 giây/lần (IndexedDB + LocalStorage + Server/Cloud + BeforeUnload)
-// - Đồng bộ 2 chiều tự động với Simple CRM Sale Cold Call
+// Simple CRM — Multi-Device Online Sync & 10-Second Auto-Save Data Service
+// Khắc phục triệt để lỗi mở trang Web mới / trình duyệt mới không đồng bộ dữ liệu:
+//   1. Tự động dò cổng HTTPS Relay Tunnel trực tiếp từ GitHub (live-relay.json) + Local 8895/8896
+//   2. Cơ chế PULL-FIRST khi vừa mở trang mới: Tải toàn bộ thẻ Kanban & đơn Closed Won từ Server về ngay
+//   3. Đồng bộ Delta 2 chiều (Upsert + Tombstone Delete + Hàng đợi cứu dữ liệu Offline) mỗi 3.5s & Auto-save 10s
+//   4. Hỗ trợ song song Firebase Realtime Database Room (Online 24/7 kể cả khi tắt máy chủ)
 // ==========================================================================
 
 (function () {
@@ -18,25 +20,44 @@
   const LS_BRIDGE_CFG_KEY = "simple_crm_fulfillment_bridge_cfg_v1";
   const LS_DEMO_PURGED_FLAG = "simple_crm_purged_demo_seeds_v2";
   const LS_LAST_AUTOSAVE_KEY = "simple_crm_last_autosave_at_v1";
+  const LS_PENDING_DELTA_KEY = "simple_crm_fulfillment_pending_delta_v1";
+  const LS_DISMISSED_EXT_KEY = "simple_crm_fulfillment_dismissed_leads_v1";
 
-  // Khóa dùng chung với Simple CRM Cold Call
+  // Khóa dùng chung 100% với Simple CRM Cold Call
   const LS_SHARED_CLOUD_URL = "nailflow_cloud_db_url";
   const LS_SHARED_CLOUD_ROOM = "nailflow_cloud_room";
+  const LS_SHARED_RELAY_URL = "simplecrm_mail_relay_url";
   const LS_WON_OUTBOX_KEY = "simple_crm_won_outbox_v1";
   const LS_FULFILLMENT_STATUS_MAP = "simple_crm_fulfillment_status_map_v1";
 
-  const AUTOSAVE_INTERVAL_MS = 10000; // Tự động lưu mỗi 10 giây/lần
+  // API GitHub Contents (Zero CDN cache) để lấy link HTTPS Tunnel mới nhất từ máy chủ chính
+  const GH_LIVE_RELAY_API = "https://api.github.com/repos/davidtranvgc-glitch/nailflow-crm/contents/live-relay.json";
+  const GH_LIVE_RELAY_RAW = "https://davidtranvgc-glitch.github.io/nailflow-crm/live-relay.json";
+
+  const AUTOSAVE_INTERVAL_MS = 10000; // Tự lưu định kỳ 10 giây/lần
+  const ONLINE_POLL_INTERVAL_MS = 3500; // Đồng bộ realtime đa trình duyệt mỗi 3.5 giây
 
   let dbPromise = null;
   let memoryClients = [];
   const subscribers = new Set();
-  const draftFlushCallbacks = new Set(); // Cho phép Drawer / Modal đăng ký hàm tự lưu bản nháp mỗi 10s
+  const draftFlushCallbacks = new Set();
 
   let syncChannel = null;
   let bridgeChannel = null;
-  let localServerAvailable = false;
-  let coldCallLocalAvailable = false;
-  let lastServerRevision = 0;
+
+  // Trạng thái kết nối Server Online / Tunnel / Cloud
+  let activeServerBase = ""; // VD: "http://127.0.0.1:8895" hoặc "https://xxxx.trycloudflare.com"
+  let onlineSyncState = "connecting"; // "connecting" | "online" | "local"
+  let onlineSyncLabel = "Đang kết nối đồng bộ...";
+  let lastKnownFulfillRev = 0;
+  let lastKnownSalesRev = 0;
+  let consecutiveSyncFailures = 0;
+  let isPullingOrPushing = false;
+  let onlinePollTimer = null;
+
+  // Hàng đợi thay đổi chưa đẩy lên Server (bảo vệ 100% khi rớt mạng tạm thời)
+  let pendingDelta = loadPendingDelta();
+  let dismissedExternalIds = loadDismissedExtIds();
 
   // Trạng thái Auto-Save 10s/lần
   let autoSaveTimer = null;
@@ -54,6 +75,63 @@
 
   let bridgeConfig = loadBridgeConfig();
 
+  function loadPendingDelta() {
+    try {
+      const raw = localStorage.getItem(LS_PENDING_DELTA_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          upserts: (parsed && parsed.upserts) || {},
+          deletedIds: (parsed && parsed.deletedIds) || {},
+          clearAllRequested: Boolean(parsed && parsed.clearAllRequested)
+        };
+      }
+    } catch (_) {}
+    return { upserts: {}, deletedIds: {}, clearAllRequested: false };
+  }
+
+  function savePendingDelta() {
+    try {
+      localStorage.setItem(LS_PENDING_DELTA_KEY, JSON.stringify(pendingDelta));
+    } catch (_) {}
+  }
+
+  function queueClientUpsertDelta(client) {
+    if (!client || !client.id) return;
+    pendingDelta.upserts[client.id] = client;
+    delete pendingDelta.deletedIds[client.id];
+    savePendingDelta();
+  }
+
+  function queueClientDeleteDelta(clientId) {
+    if (!clientId) return;
+    pendingDelta.deletedIds[clientId] = new Date().toISOString();
+    delete pendingDelta.upserts[clientId];
+    savePendingDelta();
+  }
+
+  function loadDismissedExtIds() {
+    try {
+      const raw = localStorage.getItem(LS_DISMISSED_EXT_KEY);
+      if (raw) return new Set(JSON.parse(raw) || []);
+    } catch (_) {}
+    return new Set();
+  }
+
+  function markExternalLeadDismissed(extId, normPhone) {
+    if (extId) dismissedExternalIds.add("id:" + extId);
+    if (normPhone) dismissedExternalIds.add("phone:" + normPhone);
+    try {
+      localStorage.setItem(LS_DISMISSED_EXT_KEY, JSON.stringify(Array.from(dismissedExternalIds)));
+    } catch (_) {}
+  }
+
+  function isExternalLeadDismissed(extId, normPhone) {
+    if (extId && dismissedExternalIds.has("id:" + extId)) return true;
+    if (normPhone && dismissedExternalIds.has("phone:" + normPhone)) return true;
+    return false;
+  }
+
   function isLegacySeedClient(c) {
     if (!c) return false;
     const id = String(c.id || "");
@@ -65,32 +143,36 @@
       "CC-WON-1028", "CC-WON-1022", "CC-WON-0912",
       "CC-WON-0804", "CC-WON-0988", "CC-WON-0945"
     ]);
-    if (seedExtIds.has(ext)) return true;
-    return false;
+    return seedExtIds.has(ext);
   }
 
-  function parseCloudParamsFromUrl() {
+  function parseUrlSyncParams() {
     try {
       const params = new URLSearchParams(window.location.search);
       const urlCloud = (params.get("cloud") || "").trim().replace(/\/+$/, "");
       const urlRoom = (params.get("room") || "").trim();
+      const urlRelay = (params.get("relay") || "").trim().replace(/\/+$/, "");
       if (urlCloud && /^https:\/\//i.test(urlCloud)) {
         localStorage.setItem(LS_SHARED_CLOUD_URL, urlCloud);
       }
       if (urlRoom) {
         localStorage.setItem(LS_SHARED_CLOUD_ROOM, urlRoom);
       }
+      if (urlRelay && /^https?:\/\//i.test(urlRelay)) {
+        localStorage.setItem(LS_SHARED_RELAY_URL, urlRelay);
+      }
     } catch (_) {}
   }
 
   function loadBridgeConfig() {
-    parseCloudParamsFromUrl();
+    parseUrlSyncParams();
     const sharedDbUrl =
       (localStorage.getItem(LS_SHARED_CLOUD_URL) || "").trim() ||
       ((window.NAILFLOW_FIREBASE_DEFAULT && window.NAILFLOW_FIREBASE_DEFAULT.databaseURL) || "").trim();
     const sharedRoom =
       (localStorage.getItem(LS_SHARED_CLOUD_ROOM) || "").trim() ||
       ((window.NAILFLOW_FIREBASE_DEFAULT && window.NAILFLOW_FIREBASE_DEFAULT.room) || "nailflow-7445-main");
+    const savedRelay = (localStorage.getItem(LS_SHARED_RELAY_URL) || "").trim().replace(/\/+$/, "");
 
     let saved = {};
     try {
@@ -99,9 +181,10 @@
     } catch (_) {}
 
     return {
-      provider: sharedDbUrl ? "firebase" : (saved.provider || "local_bridge"),
+      provider: sharedDbUrl ? "firebase" : (saved.provider || "online_relay"),
       firebaseDbUrl: sharedDbUrl || saved.firebaseDbUrl || "",
       firebaseRoom: sharedRoom || saved.firebaseRoom || "nailflow-7445-main",
+      relayServerUrl: savedRelay || saved.relayServerUrl || "",
       coldCallLocalUrl: saved.coldCallLocalUrl || "http://127.0.0.1:8895",
       autoAcceptColdCallBroadcast: saved.autoAcceptColdCallBroadcast !== false,
       autoReverseSyncToSale: saved.autoReverseSyncToSale !== false
@@ -128,6 +211,15 @@
       } catch (_) {}
     }
 
+    if (bridgeConfig.relayServerUrl !== undefined) {
+      bridgeConfig.relayServerUrl = String(bridgeConfig.relayServerUrl || "").trim().replace(/\/+$/, "");
+      try {
+        if (bridgeConfig.relayServerUrl) {
+          localStorage.setItem(LS_SHARED_RELAY_URL, bridgeConfig.relayServerUrl);
+        }
+      } catch (_) {}
+    }
+
     try {
       localStorage.setItem(LS_BRIDGE_CFG_KEY, JSON.stringify(bridgeConfig));
     } catch (_) {}
@@ -138,6 +230,7 @@
       detachFirebaseRealtimeRoom();
     }
 
+    discoverAndSyncOnlineServer(true);
     notifySubscribers({ type: "bridge_config_updated" });
     return bridgeConfig;
   }
@@ -154,6 +247,8 @@
     if (bridgeConfig.firebaseDbUrl) {
       qs.set("cloud", bridgeConfig.firebaseDbUrl);
       qs.set("room", bridgeConfig.firebaseRoom || "nailflow-7445-main");
+    } else if (activeServerBase && /^https:\/\//i.test(activeServerBase)) {
+      qs.set("relay", activeServerBase);
     }
     const queryStr = qs.toString() ? "?" + qs.toString() : "";
     const hashStr = leadId ? "#lead=" + encodeURIComponent(leadId) : "";
@@ -161,18 +256,24 @@
   }
 
   function getShareableOnlineUrl() {
-    let base = window.location.origin + window.location.pathname;
-    if (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost" || window.location.protocol === "file:") {
-      base = "https://davidtranvgc-glitch.github.io/nail-fulfillment-crm/";
+    let base = "https://davidtranvgc-glitch.github.io/nail-fulfillment-crm/";
+    if (
+      window.location.protocol.startsWith("http") &&
+      window.location.hostname !== "127.0.0.1" &&
+      window.location.hostname !== "localhost"
+    ) {
+      base = window.location.origin + window.location.pathname;
     }
+    const qs = new URLSearchParams();
     if (bridgeConfig.firebaseDbUrl) {
-      const qs = new URLSearchParams({
-        cloud: bridgeConfig.firebaseDbUrl,
-        room: bridgeConfig.firebaseRoom || "nailflow-7445-main"
-      });
-      return base + "?" + qs.toString();
+      qs.set("cloud", bridgeConfig.firebaseDbUrl);
+      qs.set("room", bridgeConfig.firebaseRoom || "nailflow-7445-main");
+    } else if (activeServerBase && /^https:\/\//i.test(activeServerBase)) {
+      qs.set("relay", activeServerBase);
+    } else if (bridgeConfig.relayServerUrl && /^https:\/\//i.test(bridgeConfig.relayServerUrl)) {
+      qs.set("relay", bridgeConfig.relayServerUrl);
     }
-    return base;
+    return qs.toString() ? base + "?" + qs.toString() : base;
   }
 
   // -------------------- INDEXEDDB + LOCALSTORAGE ENGINE --------------------
@@ -200,7 +301,6 @@
   }
 
   async function readAllFromStorage() {
-    // Ưu tiên đọc từ IndexedDB (tôn trọng cả mảng rỗng [] khi chưa có dữ liệu hoặc đã xóa sạch)
     try {
       const db = await openIndexedDB();
       const rows = await new Promise((resolve, reject) => {
@@ -212,7 +312,6 @@
       });
       if (Array.isArray(rows)) {
         if (rows.length > 0) return rows;
-        // Kiểm tra xem LocalStorage có bản sao không
         const mirrorRaw = localStorage.getItem(LS_MIRROR_KEY);
         if (mirrorRaw !== null) {
           const parsedMirror = JSON.parse(mirrorRaw);
@@ -241,7 +340,7 @@
     } catch (_) {}
   }
 
-  async function writeAllToStorage(clientsList, skipBroadcast = false) {
+  async function writeLocalOnly(clientsList) {
     memoryClients = clientsList;
     try {
       localStorage.setItem(LS_MIRROR_KEY, JSON.stringify(clientsList));
@@ -263,15 +362,9 @@
 
     publishReverseStatusMapToSharedStorage(clientsList);
     stampAutoSaveNow();
-
-    if (!skipBroadcast) {
-      broadcastSyncEvent({ type: "clients_replaced" });
-      pushToLocalServerIfActive(clientsList);
-      pushAllClientsToFirebase(clientsList);
-    }
   }
 
-  async function saveSingleToStorage(client, skipBroadcast = false) {
+  async function saveSingleClientEverywhere(client, skipRemotePush = false) {
     const idx = memoryClients.findIndex((c) => c.id === client.id);
     if (idx >= 0) {
       memoryClients = [
@@ -300,19 +393,447 @@
     publishReverseStatusMapToSharedStorage(memoryClients);
     stampAutoSaveNow();
 
-    if (!skipBroadcast) {
+    if (!skipRemotePush) {
       broadcastSyncEvent({ type: "client_upserted", clientId: client.id });
-      pushToLocalServerIfActive(memoryClients);
+      queueClientUpsertDelta(client);
+      flushPendingDeltaToServer();
       pushSingleClientToFirebase(client);
       pushReverseStatusToColdCall(client);
     }
   }
 
   // ==========================================================================
+  // DÒ TÌM CỔNG ĐỒNG BỘ ONLINE TỰ ĐỘNG & ĐỒNG BỘ PULL-FIRST ĐA TRÌNH DUYỆT
+  // Khi mở trang web trên bất kỳ trình duyệt mới / máy tính mới / điện thoại nào:
+  //   1. Tự lấy địa chỉ HTTPS Cloudflare Tunnel mới nhất từ GitHub (live-relay.json)
+  //   2. Kết nối tới /api/fulfillment-sync trên Server trung tâm
+  //   3. Tải toàn bộ danh sách khách đang vận hành + khách Closed Won về ngay lập tức!
+  // ==========================================================================
+  async function fetchLiveRelayUrlsFromGithub() {
+    const found = [];
+    // Nguồn 1: GitHub Contents API (Zero CDN cache — luôn lấy đúng link Tunnel vừa bật!)
+    try {
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const t = ctrl ? setTimeout(() => ctrl.abort(), 3500) : null;
+      const res = await fetch(GH_LIVE_RELAY_API, {
+        cache: "no-store",
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (t) clearTimeout(t);
+      if (res.ok) {
+        const meta = await res.json();
+        if (meta && meta.content) {
+          const decoded = JSON.parse(atob(String(meta.content).replace(/\s/g, "")));
+          if (decoded && decoded.relayUrl && /^https?:\/\//i.test(decoded.relayUrl)) {
+            found.push(decoded.relayUrl.trim().replace(/\/+$/, ""));
+          }
+        }
+      }
+    } catch (_) {}
+
+    // Nguồn 2: GitHub Pages raw file fallback
+    try {
+      const ctrl2 = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const t2 = ctrl2 ? setTimeout(() => ctrl2.abort(), 2800) : null;
+      const r2 = await fetch(GH_LIVE_RELAY_RAW + "?t=" + Date.now(), {
+        cache: "no-store",
+        signal: ctrl2 ? ctrl2.signal : undefined
+      });
+      if (t2) clearTimeout(t2);
+      if (r2.ok) {
+        const d2 = await r2.json();
+        if (d2 && d2.relayUrl && /^https?:\/\//i.test(d2.relayUrl)) {
+          found.push(d2.relayUrl.trim().replace(/\/+$/, ""));
+        }
+      }
+    } catch (_) {}
+
+    return found;
+  }
+
+  async function probeFulfillmentEndpoint(baseCandidate, timeoutMs) {
+    const clean = String(baseCandidate || "").trim().replace(/\/+$/, "");
+    const pingUrl = clean ? clean + "/api/ping" : "/api/ping";
+    try {
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs || 3500) : null;
+      const res = await fetch(pingUrl, {
+        cache: "no-store",
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (timer) clearTimeout(timer);
+      if (res.ok && (res.headers.get("content-type") || "").includes("application/json")) {
+        const info = await res.json();
+        if (info && info.ok) {
+          return { base: clean, info };
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function updateOnlineSyncBadge(stateStr, labelStr) {
+    onlineSyncState = stateStr;
+    onlineSyncLabel = labelStr;
+    notifySubscribers({ type: "sync_status_changed", state: stateStr, label: labelStr });
+  }
+
+  async function discoverAndSyncOnlineServer(forceReprobe = false) {
+    if (!forceReprobe && activeServerBase) {
+      await syncWithOnlineServer(false);
+      return activeServerBase;
+    }
+
+    updateOnlineSyncBadge(
+      fbAttached ? "online" : "connecting",
+      fbAttached ? "Firebase Cloud Live" : "Đang kết nối Server Online..."
+    );
+
+    const urlParams = new URLSearchParams(window.location.search);
+    const paramRelay = (urlParams.get("relay") || "").trim().replace(/\/+$/, "");
+    const savedRelay = (localStorage.getItem(LS_SHARED_RELAY_URL) || bridgeConfig.relayServerUrl || "").trim().replace(/\/+$/, "");
+    const ghRelays = await fetchLiveRelayUrlsFromGithub();
+
+    const isGithubPages = (window.location.hostname || "").endsWith("github.io");
+    const isHttpLocal = window.location.protocol.startsWith("http") && !isGithubPages;
+
+    // Ưu tiên cổng 8895 (Server trung tâm nối chung với Cloudflare Tunnel & Cold Call CRM) để mọi trình duyệt và mọi máy đều dùng chung 1 kho duy nhất!
+    const candidates = [];
+    if (paramRelay) candidates.push(paramRelay);
+    candidates.push("http://127.0.0.1:8895");
+    for (const gr of ghRelays) {
+      if (!candidates.includes(gr)) candidates.push(gr);
+    }
+    if (savedRelay && !candidates.includes(savedRelay)) candidates.push(savedRelay);
+    if (isHttpLocal) candidates.push("");
+    candidates.push("http://127.0.0.1:8896");
+
+    let connected = null;
+    for (const cand of candidates) {
+      if (cand !== "" && !/^https?:\/\//i.test(cand)) continue;
+      // Nếu trang đang chạy trên HTTPS (GitHub Pages), trình duyệt cho phép gọi tới http://127.0.0.1 (Loopback) hoặc https://...
+      const isLocalLoopback = cand.includes("127.0.0.1") || cand.includes("localhost");
+      const hit = await probeFulfillmentEndpoint(cand, isLocalLoopback ? 1300 : 4200);
+      if (hit) {
+        connected = hit;
+        break;
+      }
+    }
+
+    if (connected) {
+      activeServerBase = connected.base;
+      consecutiveSyncFailures = 0;
+
+      // Lưu lại địa chỉ HTTPS Tunnel để lần mở sau kết nối tức thì
+      const discoveredHttps =
+        (connected.base && /^https:\/\//i.test(connected.base) ? connected.base : "") ||
+        (connected.info && connected.info.publicUrl && /^https:\/\//i.test(connected.info.publicUrl)
+          ? connected.info.publicUrl.trim().replace(/\/+$/, "")
+          : "");
+      if (discoveredHttps) {
+        try {
+          localStorage.setItem(LS_SHARED_RELAY_URL, discoveredHttps);
+          bridgeConfig.relayServerUrl = discoveredHttps;
+        } catch (_) {}
+      }
+
+      const isTunnel = activeServerBase.startsWith("https://");
+      updateOnlineSyncBadge(
+        "online",
+        fbAttached
+          ? "Cloud + Server Realtime"
+          : isTunnel
+          ? "Online Realtime Live"
+          : "Server Đồng Bộ Live"
+      );
+
+      // QUAN TRỌNG: Ngay khi vừa kết nối từ trình duyệt mới -> PULL toàn bộ dữ liệu từ Server về trước!
+      await syncWithOnlineServer(true);
+      startOnlinePollingLoop();
+      return activeServerBase;
+    }
+
+    activeServerBase = "";
+    if (fbAttached) {
+      updateOnlineSyncBadge("online", "Firebase Cloud Live");
+    } else {
+      updateOnlineSyncBadge("local", "Lưu cục bộ (Chờ bật Link Online)");
+    }
+    startOnlinePollingLoop();
+    return "";
+  }
+
+  function mergeTwoClientRecords(localC, remoteC) {
+    if (!localC) return sanitizeClientRecord(remoteC);
+    if (!remoteC) return sanitizeClientRecord(localC);
+
+    const lTime = localC.lastUpdatedAt || "";
+    const rTime = remoteC.lastUpdatedAt || "";
+    const newer = rTime >= lTime ? remoteC : localC;
+    const older = rTime >= lTime ? localC : remoteC;
+
+    // Hợp nhất danh sách nhật ký (logs) không làm mất bất kỳ dòng lịch sử nào
+    const logMap = new Map();
+    for (const lg of [...(newer.logs || []), ...(older.logs || [])]) {
+      if (lg && lg.id && !logMap.has(lg.id)) {
+        logMap.set(lg.id, lg);
+      }
+    }
+    const mergedLogs = Array.from(logMap.values()).sort((a, b) =>
+      String(b.at || "").localeCompare(String(a.at || ""))
+    );
+
+    return sanitizeClientRecord({
+      ...older,
+      ...newer,
+      logs: mergedLogs
+    });
+  }
+
+  async function flushPendingDeltaToServer() {
+    if (!activeServerBase && window.location.hostname.endsWith("github.io")) return false;
+    const syncUrl = activeServerBase
+      ? activeServerBase + "/api/fulfillment-sync"
+      : "/api/fulfillment-sync";
+
+    const upsertList = Object.values(pendingDelta.upserts || {});
+    const deletedList = Object.keys(pendingDelta.deletedIds || {});
+    const wantClear = Boolean(pendingDelta.clearAllRequested);
+
+    if (!wantClear && upsertList.length === 0 && deletedList.length === 0) {
+      return true;
+    }
+
+    try {
+      const bodyPayload = wantClear
+        ? { action: "clear_all" }
+        : {
+            action: "push",
+            upserts: upsertList,
+            deletedIds: deletedList
+          };
+
+      const res = await fetch(syncUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyPayload)
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok) {
+          if (wantClear) {
+            pendingDelta = { upserts: {}, deletedIds: {}, clearAllRequested: false };
+          } else {
+            for (const item of upsertList) {
+              const cur = pendingDelta.upserts[item.id];
+              if (cur && cur.lastUpdatedAt === item.lastUpdatedAt) {
+                delete pendingDelta.upserts[item.id];
+              }
+            }
+            for (const did of deletedList) {
+              delete pendingDelta.deletedIds[did];
+            }
+          }
+          savePendingDelta();
+          if (typeof data.revision === "number") {
+            lastKnownFulfillRev = Math.max(lastKnownFulfillRev, data.revision);
+          }
+          consecutiveSyncFailures = 0;
+          return true;
+        }
+      }
+    } catch (_) {
+      consecutiveSyncFailures += 1;
+    }
+    return false;
+  }
+
+  async function syncWithOnlineServer(forceFullPull = false) {
+    if (isPullingOrPushing) return { synced: false };
+    if (!activeServerBase && window.location.hostname.endsWith("github.io")) {
+      return { synced: false };
+    }
+
+    isPullingOrPushing = true;
+    try {
+      // 1. Nếu có thao tác xóa/sửa đang nằm trong hàng đợi của chính máy này -> đẩy lên trước
+      await flushPendingDeltaToServer();
+
+      // 2. Kéo dữ liệu mới từ Server trung tâm về (Pull-First cho máy mới đăng nhập!)
+      const sinceRev = forceFullPull ? 0 : lastKnownFulfillRev;
+      const salesSince = forceFullPull ? 0 : lastKnownSalesRev;
+      const base = activeServerBase || "";
+      const url =
+        base +
+        "/api/fulfillment-sync?since=" +
+        sinceRev +
+        "&salesSince=" +
+        salesSince +
+        "&t=" +
+        Date.now();
+
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
+      const res = await fetch(url, {
+        cache: "no-store",
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (timer) clearTimeout(timer);
+
+      if (!res.ok) {
+        consecutiveSyncFailures += 1;
+        if (consecutiveSyncFailures >= 2) {
+          activeServerBase = "";
+          updateOnlineSyncBadge("connecting", "Đang dò lại cổng Online...");
+        }
+        return { synced: false };
+      }
+
+      consecutiveSyncFailures = 0;
+      const payload = await res.json();
+      if (!payload || !payload.ok) return { synced: false };
+
+      if (typeof payload.revision === "number") {
+        lastKnownFulfillRev = payload.revision;
+      }
+      if (typeof payload.salesRevision === "number") {
+        lastKnownSalesRev = payload.salesRevision;
+      }
+
+      if (payload.upToDate && !forceFullPull) {
+        return { synced: true, upToDate: true };
+      }
+
+      const remoteClientsObj = payload.clients || {};
+      const remoteDeletedObj = payload.deletedIds || {};
+      const remoteWonLeads = Array.isArray(payload.wonLeads) ? payload.wonLeads : [];
+
+      const localMap = new Map(memoryClients.map((c) => [c.id, c]));
+      let localChanged = false;
+      const localOnlyToUpload = [];
+
+      // Áp dụng các thẻ đã bị xóa trên máy khác
+      for (const delId of Object.keys(remoteDeletedObj)) {
+        if (localMap.has(delId)) {
+          const localItem = localMap.get(delId);
+          const delTime = remoteDeletedObj[delId] || "";
+          if (!delTime || (localItem.lastUpdatedAt || "") <= delTime) {
+            localMap.delete(delId);
+            localChanged = true;
+          }
+        }
+      }
+
+      // Hợp nhất toàn bộ thẻ từ Server về trình duyệt hiện tại (kể cả trình duyệt mới tinh!)
+      for (const cid of Object.keys(remoteClientsObj)) {
+        if (remoteDeletedObj[cid]) continue;
+        const rRaw = remoteClientsObj[cid];
+        if (!rRaw || !rRaw.id || isLegacySeedClient(rRaw)) continue;
+        if (pendingDelta.deletedIds[cid]) continue;
+
+        const existingLocal = localMap.get(cid);
+        if (!existingLocal) {
+          localMap.set(cid, sanitizeClientRecord(rRaw));
+          localChanged = true;
+        } else if ((rRaw.lastUpdatedAt || "") > (existingLocal.lastUpdatedAt || "")) {
+          localMap.set(cid, mergeTwoClientRecords(existingLocal, rRaw));
+          localChanged = true;
+        }
+      }
+
+      // Nếu máy hiện tại có thẻ tạo sẵn từ trước mà Server chưa có (và chưa từng bị xóa) -> đẩy lên Server để các máy khác cùng thấy!
+      for (const [lid, lClient] of localMap.entries()) {
+        if (!remoteClientsObj[lid] && !remoteDeletedObj[lid] && !isLegacySeedClient(lClient)) {
+          localOnlyToUpload.push(lClient);
+        }
+      }
+
+      if (localChanged) {
+        await writeLocalOnly(Array.from(localMap.values()));
+      }
+
+      if (localOnlyToUpload.length > 0) {
+        for (const item of localOnlyToUpload) {
+          queueClientUpsertDelta(item);
+        }
+        await flushPendingDeltaToServer();
+      }
+
+      // Tự động tiếp nhận các khách Closed Won từ CRM Sale trên Server mà bảng Vận Hành chưa có
+      let importedWonCount = 0;
+      for (const wLead of remoteWonLeads) {
+        if (!wLead || wLead.isDemo || isLegacySeedClient(wLead)) continue;
+        const normP = Catalog.normalizeUSPhone(wLead.phone);
+        const extId = String(wLead.id || "").trim();
+        if (isExternalLeadDismissed(extId, normP)) continue;
+
+        const existsInBoard = memoryClients.some(
+          (c) =>
+            (extId && c.external_lead_id === extId) ||
+            (normP && normP.length === 10 && c.normalizedPhone === normP)
+        );
+        if (!existsInBoard) {
+          const r = await receiveClosedDeal(convertColdCallLeadToPayload(wLead), {
+            source: "broadcast_bridge",
+            silent: true
+          });
+          if (r.action === "created") importedWonCount += 1;
+        }
+      }
+
+      if (localChanged || importedWonCount > 0) {
+        notifySubscribers({
+          type: "remote_online_synced",
+          total: memoryClients.length,
+          importedWonCount
+        });
+      }
+
+      // Kiểm tra thêm hàng đợi Webhook cục bộ nếu đang kết nối cổng 8896
+      if (activeServerBase.includes("8896") || (!activeServerBase && window.location.port === "8896")) {
+        await pullWebhookQueueFromLocal8896();
+      }
+
+      return {
+        synced: true,
+        totalClients: memoryClients.length,
+        importedWonCount
+      };
+    } catch (_) {
+      return { synced: false };
+    } finally {
+      isPullingOrPushing = false;
+    }
+  }
+
+  function startOnlinePollingLoop() {
+    if (onlinePollTimer) clearInterval(onlinePollTimer);
+    onlinePollTimer = setInterval(async () => {
+      if (activeServerBase) {
+        await syncWithOnlineServer(false);
+      } else {
+        await discoverAndSyncOnlineServer(true);
+      }
+    }, ONLINE_POLL_INTERVAL_MS);
+  }
+
+  async function pullWebhookQueueFromLocal8896() {
+    try {
+      const base = activeServerBase.includes("8896") ? activeServerBase : "";
+      const res = await fetch(base + "/api/webhook/consume", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && Array.isArray(data.deals) && data.deals.length > 0) {
+        for (const dealPayload of data.deals) {
+          await receiveClosedDeal(dealPayload, { source: "http_webhook" });
+        }
+      }
+    } catch (_) {}
+  }
+
+  // ==========================================================================
   // BỘ TỰ ĐỘNG LƯU ĐỊNH KỲ 10 GIÂY / LẦN (10-SECOND AUTO-SAVE ENGINE)
-  // - Tự lưu mọi bản nháp đang gõ dở trên Drawer / Modal
-  // - Ghi bền vững toàn bộ trạng thái xuống IndexedDB + LocalStorage + Server/Cloud
-  // - Tự lưu khẩn cấp khi chuyển tab hoặc đóng trình duyệt (beforeunload)
   // ==========================================================================
   function registerDraftAutoSave(fn) {
     draftFlushCallbacks.add(fn);
@@ -329,44 +850,26 @@
     notifySubscribers({ type: "autosave_started", reason });
 
     try {
-      // 1. Gọi toàn bộ callback lưu nháp đang mở trên UI (Drawer / Form)
       for (const flushFn of draftFlushCallbacks) {
         try {
           await flushFn(reason);
         } catch (_) {}
       }
 
-      // 2. Ghi bền vững toàn bộ danh sách khách hàng xuống IndexedDB & LocalStorage Mirror
-      try {
-        localStorage.setItem(LS_MIRROR_KEY, JSON.stringify(memoryClients));
-      } catch (_) {}
+      await writeLocalOnly(memoryClients);
 
-      try {
-        const db = await openIndexedDB();
-        await new Promise((resolve, reject) => {
-          const tx = db.transaction(STORE_CLIENTS, "readwrite");
-          const store = tx.objectStore(STORE_CLIENTS);
-          store.clear();
-          for (const c of memoryClients) {
-            store.put(c);
-          }
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error);
-        });
-      } catch (_) {}
-
-      // 3. Đồng bộ bản chụp sang Local Server / Firebase & cập nhật trạng thái ngược về CRM Sale
-      publishReverseStatusMapToSharedStorage(memoryClients);
-      if (localServerAvailable) {
-        await pushToLocalServerIfActive(memoryClients);
+      // Đẩy mọi thay đổi tồn đọng & đồng bộ hai chiều với Server Online / Cloud
+      if (activeServerBase) {
+        await syncWithOnlineServer(reason === "manual_click");
+      } else {
+        await discoverAndSyncOnlineServer(true);
       }
-      if (fbAttached && fbRoomRef && !isApplyingRemote) {
+
+      if (fbAttached && fbRoomRef && !isApplyingRemote && memoryClients.length > 0) {
         await pushAllClientsToFirebase(memoryClients);
       }
 
-      // 4. Quét nhẹ xem có đơn Closed Won mới từ CRM Sale chưa kéo sang không
       await syncClosedWonFromColdCall({ silent: true });
-
       stampAutoSaveNow();
     } finally {
       isAutoSaving = false;
@@ -386,14 +889,16 @@
       runAutoSaveNow("interval_10s");
     }, AUTOSAVE_INTERVAL_MS);
 
-    // Lưu tức thì khi người dùng ẩn tab hoặc đóng trình duyệt
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") {
         try {
           for (const flushFn of draftFlushCallbacks) flushFn("visibility_hidden");
           localStorage.setItem(LS_MIRROR_KEY, JSON.stringify(memoryClients));
+          flushPendingDeltaToServer();
           stampAutoSaveNow();
         } catch (_) {}
+      } else if (document.visibilityState === "visible") {
+        syncWithOnlineServer(false);
       }
     });
 
@@ -497,10 +1002,9 @@
       } catch (_) {}
     }
 
-    if (coldCallLocalAvailable && client.external_lead_id) {
+    if (activeServerBase && client.external_lead_id) {
       try {
-        const base8895 = (bridgeConfig.coldCallLocalUrl || "http://127.0.0.1:8895").replace(/\/+$/, "");
-        await fetch(base8895 + "/api/fulfillment-reverse", {
+        await fetch(activeServerBase + "/api/fulfillment-reverse", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(snap)
@@ -612,6 +1116,16 @@
 
   async function syncClosedWonFromColdCall(options = {}) {
     const silent = Boolean(options.silent);
+
+    // Nếu người dùng bấm đồng bộ thủ công -> ép kết nối & kéo toàn bộ dữ liệu từ Server Online về trước!
+    if (!silent) {
+      if (activeServerBase) {
+        await syncWithOnlineServer(true);
+      } else {
+        await discoverAndSyncOnlineServer(true);
+      }
+    }
+
     const collectedWonLeads = new Map();
 
     try {
@@ -666,27 +1180,21 @@
       }
     }
 
-    try {
-      const base8895 = (bridgeConfig.coldCallLocalUrl || "http://127.0.0.1:8895").replace(/\/+$/, "");
-      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-      const t = ctrl ? setTimeout(() => ctrl.abort(), 1800) : null;
-      const res = await fetch(base8895 + "/api/online-sync?since=0", {
-        cache: "no-store",
-        signal: ctrl ? ctrl.signal : undefined
-      });
-      if (t) clearTimeout(t);
-      if (res.ok) {
-        coldCallLocalAvailable = true;
-        const data = await res.json();
-        const leadsObj = (data && data.leads) || {};
-        for (const k of Object.keys(leadsObj)) {
-          const l = leadsObj[k];
-          if (l && l.status === "won" && !l.isDemo) {
-            collectedWonLeads.set(l.id || k, l);
+    if (activeServerBase) {
+      try {
+        const res = await fetch(activeServerBase + "/api/online-sync?since=0", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          const leadsObj = (data && data.leads) || {};
+          for (const k of Object.keys(leadsObj)) {
+            const l = leadsObj[k];
+            if (l && l.status === "won" && !l.isDemo) {
+              collectedWonLeads.set(l.id || k, l);
+            }
           }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
     if (bridgeConfig.firebaseDbUrl) {
       try {
@@ -721,6 +1229,8 @@
 
       const normPhone = Catalog.normalizeUSPhone(payload.phone);
       const extId = String(payload.external_lead_id || "").trim();
+      if (silent && isExternalLeadDismissed(extId, normPhone)) continue;
+
       const alreadyExists = memoryClients.some(
         (c) =>
           (extId && c.external_lead_id === extId) ||
@@ -753,8 +1263,10 @@
 
     return {
       foundWon: collectedWonLeads.size,
+      totalClients: memoryClients.length,
       created,
-      merged
+      merged,
+      onlineConnected: Boolean(activeServerBase || fbAttached)
     };
   }
 
@@ -765,6 +1277,7 @@
     if (fbRoomRef && fbAttached) {
       try {
         fbRoomRef.child("fulfillment_clients").off();
+        fbRoomRef.child("fulfillment_deleted").off();
         fbRoomRef.child("leads").off();
       } catch (_) {}
     }
@@ -802,19 +1315,29 @@
         let changed = false;
 
         for (const rClient of remoteList) {
+          if (pendingDelta.deletedIds[rClient.id]) continue;
           const lClient = localMap.get(rClient.id);
           if (!lClient || (rClient.lastUpdatedAt || "") > (lClient.lastUpdatedAt || "")) {
-            localMap.set(rClient.id, rClient);
+            localMap.set(rClient.id, mergeTwoClientRecords(lClient, rClient));
             changed = true;
           }
         }
 
         if (changed) {
           isApplyingRemote = true;
-          const mergedArr = Array.from(localMap.values());
-          await writeAllToStorage(mergedArr, true);
+          await writeLocalOnly(Array.from(localMap.values()));
           isApplyingRemote = false;
           notifySubscribers({ type: "firebase_realtime_sync" });
+        }
+      });
+
+      fbRoomRef.child("fulfillment_deleted").on("child_added", async (snap) => {
+        const delId = snap.key;
+        if (delId && memoryClients.some((c) => c.id === delId)) {
+          isApplyingRemote = true;
+          await writeLocalOnly(memoryClients.filter((c) => c.id !== delId));
+          isApplyingRemote = false;
+          notifySubscribers({ type: "firebase_client_deleted", clientId: delId });
         }
       });
 
@@ -823,6 +1346,7 @@
         const lead = snap.val();
         if (!lead || lead.status !== "won" || lead.isDemo) return;
         const normPhone = Catalog.normalizeUSPhone(lead.phone);
+        if (isExternalLeadDismissed(lead.id, normPhone)) return;
         const already = memoryClients.some(
           (c) =>
             (lead.id && c.external_lead_id === lead.id) ||
@@ -838,6 +1362,7 @@
       activeLeadsQuery.on("child_changed", handleRemoteLead);
 
       fbAttached = true;
+      updateOnlineSyncBadge("online", activeServerBase ? "Cloud + Server Realtime" : "Firebase Cloud Live");
       notifySubscribers({ type: "firebase_connected" });
       return true;
     } catch (err) {
@@ -851,6 +1376,7 @@
     if (!fbAttached || !fbRoomRef || isApplyingRemote || !client) return;
     try {
       await fbRoomRef.child("fulfillment_clients").child(client.id).set(client);
+      await fbRoomRef.child("fulfillment_deleted").child(client.id).remove();
     } catch (_) {}
   }
 
@@ -865,7 +1391,7 @@
     } catch (_) {}
   }
 
-  // -------------------- REALTIME CHANNELS & LOCAL SERVER HOOK --------------------
+  // -------------------- REALTIME CHANNELS & BOOTSTRAP --------------------
   function setupRealtimeChannels() {
     if (typeof window.BroadcastChannel === "function") {
       syncChannel = new BroadcastChannel("simple_crm_fulfillment_sync_v1");
@@ -910,77 +1436,22 @@
       }
     });
 
-    if (window.location.protocol.startsWith("http")) {
-      probeAndPollLocalServer();
-    }
-
     if (bridgeConfig.firebaseDbUrl) {
       connectFirebaseRealtimeRoom();
     }
 
-    // Khởi động bộ Auto-Save định kỳ 10 giây/lần
+    // Dò tìm Server Online / Tunnel từ GitHub và PULL dữ liệu về ngay khi mở trang mới!
+    discoverAndSyncOnlineServer(true);
+
     startAutoSaveLoop();
 
-    setTimeout(() => syncClosedWonFromColdCall({ silent: true }), 450);
     window.addEventListener("focus", () => {
-      syncClosedWonFromColdCall({ silent: true });
+      if (activeServerBase) {
+        syncWithOnlineServer(false);
+      } else {
+        discoverAndSyncOnlineServer(true);
+      }
     });
-  }
-
-  async function probeAndPollLocalServer() {
-    try {
-      const res = await fetch("/api/ping", { cache: "no-store" });
-      if (res.ok && (res.headers.get("content-type") || "").includes("application/json")) {
-        const info = await res.json();
-        if (info && info.ok) {
-          localServerAvailable = true;
-          notifySubscribers({ type: "server_connected", info });
-          await pullWebhookQueueFromServer();
-          setInterval(pullWebhookQueueFromServer, 2500);
-        }
-      }
-    } catch (_) {
-      localServerAvailable = false;
-    }
-
-    try {
-      const base8895 = (bridgeConfig.coldCallLocalUrl || "http://127.0.0.1:8895").replace(/\/+$/, "");
-      const r8895 = await fetch(base8895 + "/api/ping", { cache: "no-store" });
-      if (r8895.ok) {
-        coldCallLocalAvailable = true;
-        notifySubscribers({ type: "coldcall_local_connected" });
-      }
-    } catch (_) {}
-  }
-
-  async function pullWebhookQueueFromServer() {
-    if (!localServerAvailable) return;
-    try {
-      const res = await fetch("/api/webhook/consume", { cache: "no-store" });
-      if (!res.ok) return;
-      const data = await res.json();
-      if (data && Array.isArray(data.deals) && data.deals.length > 0) {
-        for (const dealPayload of data.deals) {
-          await receiveClosedDeal(dealPayload, { source: "http_webhook" });
-        }
-      }
-    } catch (_) {}
-  }
-
-  async function pushToLocalServerIfActive(clientsList) {
-    if (!localServerAvailable) return;
-    try {
-      lastServerRevision += 1;
-      await fetch("/api/state", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          revision: lastServerRevision,
-          updatedAt: new Date().toISOString(),
-          clients: clientsList
-        })
-      });
-    } catch (_) {}
   }
 
   function broadcastSyncEvent(payload) {
@@ -1232,6 +1703,12 @@
       "";
     const normPhone = Catalog.normalizeUSPhone(rawPhone);
 
+    // Nếu người dùng tự nhập lại tiệm từng xóa trước đó, gỡ khỏi danh sách ẩn
+    if (sourceKey === "manual_intake" || sourceKey === "import_file") {
+      if (rawExtId) dismissedExternalIds.delete("id:" + rawExtId);
+      if (normPhone) dismissedExternalIds.delete("phone:" + normPhone);
+    }
+
     const salonName = String(
       payload.salonName || payload["Tên tiệm Nail"] || payload.salon || "Tiệm Nail Chưa Đặt Tên"
     ).trim();
@@ -1341,7 +1818,7 @@
         ]
       };
 
-      await saveSingleToStorage(updated);
+      await saveSingleClientEverywhere(updated);
       if (!silent) {
         notifySubscribers({ type: "deal_merged", clientId: updated.id, source: sourceKey });
       }
@@ -1352,8 +1829,20 @@
       ? String(payload.packageName).trim()
       : pkgMatch.packageName;
 
+    // Tạo ID định danh ổn định dựa trên SĐT hoặc external_lead_id để 2 trình duyệt không bao giờ sinh 2 thẻ trùng nhau cho cùng 1 tiệm!
+    const deterministicSuffix =
+      (normPhone && normPhone.length === 10 ? "p" + normPhone : "") ||
+      (rawExtId ? "e" + rawExtId.replace(/[^a-zA-Z0-9]/g, "") : "");
+    const stableId =
+      payload.id && String(payload.id).startsWith("client_")
+        ? payload.id
+        : deterministicSuffix
+        ? "client_" + deterministicSuffix
+        : "client_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7);
+
     const newRecord = sanitizeClientRecord({
       ...payload,
+      id: stableId,
       external_lead_id: rawExtId || ("CC-" + Date.now().toString().slice(-5)),
       salonName,
       ownerName,
@@ -1413,7 +1902,7 @@
           ]
     });
 
-    await saveSingleToStorage(newRecord);
+    await saveSingleClientEverywhere(newRecord);
     if (!silent) {
       notifySubscribers({ type: "deal_created", clientId: newRecord.id, source: sourceKey });
     }
@@ -1448,7 +1937,7 @@
       logs: nextLogs
     };
 
-    await saveSingleToStorage(updated);
+    await saveSingleClientEverywhere(updated);
     notifySubscribers({ type: "client_updated", clientId });
     return updated;
   }
@@ -1561,24 +2050,41 @@
   }
 
   async function deleteClient(clientId) {
+    const target = memoryClients.find((c) => c.id === clientId);
+    if (target) {
+      markExternalLeadDismissed(target.external_lead_id, target.normalizedPhone);
+    }
     memoryClients = memoryClients.filter((c) => c.id !== clientId);
+    await writeLocalOnly(memoryClients);
+    queueClientDeleteDelta(clientId);
+    flushPendingDeltaToServer();
+    broadcastSyncEvent({ type: "client_deleted", clientId });
+
     if (fbAttached && fbRoomRef) {
       try {
         await fbRoomRef.child("fulfillment_clients").child(clientId).remove();
+        await fbRoomRef.child("fulfillment_deleted").child(clientId).set(new Date().toISOString());
       } catch (_) {}
     }
-    await writeAllToStorage(memoryClients);
     notifySubscribers({ type: "client_deleted", clientId });
   }
 
   async function clearAllClients() {
+    for (const c of memoryClients) {
+      markExternalLeadDismissed(c.external_lead_id, c.normalizedPhone);
+    }
     memoryClients = [];
+    await writeLocalOnly([]);
+    pendingDelta = { upserts: {}, deletedIds: {}, clearAllRequested: true };
+    savePendingDelta();
+    await flushPendingDeltaToServer();
+    broadcastSyncEvent({ type: "clients_replaced" });
+
     if (fbAttached && fbRoomRef) {
       try {
         await fbRoomRef.child("fulfillment_clients").remove();
       } catch (_) {}
     }
-    await writeAllToStorage([]);
     notifySubscribers({ type: "all_cleared" });
     return [];
   }
@@ -1714,6 +2220,7 @@
       else skipped++;
     }
 
+    await flushPendingDeltaToServer();
     notifySubscribers({ type: "import_completed", created, merged, skipped });
     return { totalRead: records.length, created, merged, skipped };
   }
@@ -1802,14 +2309,13 @@
     let existing = await readAllFromStorage();
     let cleaned = Array.isArray(existing) ? existing.map(sanitizeClientRecord) : [];
 
-    // Tự động dọn sạch toàn bộ 9 tiệm dữ liệu mẫu cũ (nếu còn lưu trong trình duyệt từ phiên trước)
     const hadDemoSeeds = cleaned.some(isLegacySeedClient);
     if (hadDemoSeeds || !localStorage.getItem(LS_DEMO_PURGED_FLAG)) {
       cleaned = cleaned.filter((c) => !isLegacySeedClient(c));
       try {
         localStorage.setItem(LS_DEMO_PURGED_FLAG, "1");
       } catch (_) {}
-      await writeAllToStorage(cleaned, false);
+      await writeLocalOnly(cleaned);
     } else {
       memoryClients = cleaned;
       publishReverseStatusMapToSharedStorage(cleaned);
@@ -1832,9 +2338,11 @@
   function getBridgeStatus() {
     return {
       config: { ...bridgeConfig },
-      localServerAvailable,
-      coldCallLocalAvailable,
+      activeServerBase,
+      onlineSyncState,
+      onlineSyncLabel,
       firebaseConnected: fbAttached,
+      pendingChangesCount: Object.keys(pendingDelta.upserts || {}).length,
       coldCallAppUrl: getColdCallAppUrl(),
       shareableOnlineUrl: getShareableOnlineUrl()
     };
@@ -1847,6 +2355,8 @@
     computeClientSignals,
     receiveClosedDeal,
     syncClosedWonFromColdCall,
+    discoverAndSyncOnlineServer,
+    syncWithOnlineServer,
     updateClient,
     moveClientStage,
     renewOrUpsellClient,
@@ -1859,7 +2369,6 @@
     saveBridgeConfig,
     getColdCallAppUrl,
     getShareableOnlineUrl,
-    // Auto-Save 10s API
     runAutoSaveNow,
     getAutoSaveState,
     registerDraftAutoSave,

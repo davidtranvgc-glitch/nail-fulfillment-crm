@@ -627,6 +627,9 @@ window.CRMUI.runJSXModule(String.raw`
     const autoSaveInfo = DataService.getAutoSaveState();
     const [firebaseDbUrl, setFirebaseDbUrl] = useState(bridgeState.config.firebaseDbUrl || "");
     const [firebaseRoom, setFirebaseRoom] = useState(bridgeState.config.firebaseRoom || "nailflow-7445-main");
+    const [relayServerUrl, setRelayServerUrl] = useState(
+      bridgeState.activeServerBase || bridgeState.config.relayServerUrl || ""
+    );
     const [autoBroadcast, setAutoBroadcast] = useState(
       bridgeState.config.autoAcceptColdCallBroadcast !== false
     );
@@ -639,6 +642,7 @@ window.CRMUI.runJSXModule(String.raw`
         const latest = DataService.getBridgeStatus();
         setFirebaseDbUrl(latest.config.firebaseDbUrl || "");
         setFirebaseRoom(latest.config.firebaseRoom || "nailflow-7445-main");
+        setRelayServerUrl(latest.activeServerBase || latest.config.relayServerUrl || "");
         setAutoBroadcast(latest.config.autoAcceptColdCallBroadcast !== false);
         setAutoReverse(latest.config.autoReverseSyncToSale !== false);
         setTab(initialTab || "bridge");
@@ -677,16 +681,15 @@ window.CRMUI.runJSXModule(String.raw`
     const handleSaveBridge = (e) => {
       e.preventDefault();
       DataService.saveBridgeConfig({
-        provider: firebaseDbUrl.trim() ? "firebase" : "local_bridge",
+        provider: firebaseDbUrl.trim() ? "firebase" : "online_relay",
         firebaseDbUrl: firebaseDbUrl.trim(),
         firebaseRoom: firebaseRoom.trim() || "nailflow-7445-main",
+        relayServerUrl: relayServerUrl.trim(),
         autoAcceptColdCallBroadcast: autoBroadcast,
         autoReverseSyncToSale: autoReverse
       });
       showToast(
-        firebaseDbUrl.trim()
-          ? "🌐 Đã kết nối phòng Cloud Online dùng chung với CRM Sale Cold Call!"
-          : "✅ Đã lưu cấu hình đồng bộ trực tiếp!",
+        "✅ Đã lưu & kích hoạt đồng bộ dữ liệu trực tuyến đa trình duyệt!",
         "success"
       );
     };
@@ -842,18 +845,33 @@ window.CRMUI.runJSXModule(String.raw`
                 <form onSubmit={handleSaveBridge} className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
-                      ☁️ Phòng Đồng Bộ Đa Máy Tính (Chung Firebase Room với CRM Sale)
+                      ☁️ Kênh Đồng Bộ Đa Máy Tính / Trình Duyệt Mới
                     </div>
                     <span
                       className={[
                         "text-[14.5px] font-extrabold px-2.5 py-0.5 rounded-full border",
-                        bridgeState.firebaseConnected
+                        bridgeState.onlineSyncState === "online" || bridgeState.firebaseConnected
                           ? "bg-emerald-100 text-emerald-800 border-emerald-300"
-                          : "bg-white text-slate-600 border-slate-200"
+                          : "bg-orange-100 text-orange-800 border-orange-300"
                       ].join(" ")}
                     >
-                      {bridgeState.firebaseConnected ? "🟢 Đang kết nối Cloud Live" : "⚪ Đang đồng bộ Trình duyệt / Local"}
+                      {bridgeState.onlineSyncState === "online" || bridgeState.firebaseConnected
+                        ? "🟢 Đã nối Online (" + (bridgeState.activeServerBase || "Firebase Cloud") + ")"
+                        : "🟠 Chưa tìm thấy Server Online"}
                     </span>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Cổng HTTPS Relay Server (Tự động lấy từ Tao-Link-Online-Chia-Se.bat trên GitHub)
+                    </label>
+                    <input
+                      type="url"
+                      value={relayServerUrl}
+                      onChange={(e) => setRelayServerUrl(e.target.value)}
+                      placeholder="Tự động nhận diện https://xxxx.trycloudflare.com hoặc http://127.0.0.1:8895"
+                      className="w-full px-3.5 py-2 text-xs font-semibold rounded-xl bg-white border border-slate-200 focus:border-sky-500 focus:outline-none text-teal-800"
+                    />
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

@@ -421,6 +421,8 @@ window.CRMUI.runJSXModule(String.raw`
           }
         } else if (meta && meta.type === "coldcall_bulk_synced" && meta.created > 0) {
           showToast("🔄 Đã tự động đồng bộ " + meta.created + " khách Đã Chốt từ CRM Sale Cold Call!", "success");
+        } else if (meta && meta.type === "remote_online_synced" && meta.total > 0) {
+          showToast("🌐 Đã tải & đồng bộ trực tuyến " + meta.total + " hồ sơ tiệm từ Server!", "success");
         }
       });
 
@@ -643,22 +645,34 @@ window.CRMUI.runJSXModule(String.raw`
     };
 
     const handleSyncFromColdCallManual = async () => {
+      showToast("🔄 Đang kết nối Server Online & đồng bộ dữ liệu 2 chiều...", "info");
+      await DataService.discoverAndSyncOnlineServer(true);
       const res = await DataService.syncClosedWonFromColdCall({ silent: false });
+      const st = DataService.getBridgeStatus();
+
+      if (!res.onlineConnected && !st.firebaseConnected) {
+        showToast(
+          "⚠️ Chưa dò thấy Server Online — Hãy bật Tao-Link-Online-Chia-Se.bat trên máy chủ hoặc gắn Firebase URL!",
+          "warning"
+        );
+        return;
+      }
+
       if (res.created > 0 || res.merged > 0) {
         showToast(
-          "✨ Đồng bộ thành công từ CRM Sale: +" +
+          "✨ Đồng bộ Online hoàn tất: +" +
             res.created +
-            " đơn mới, cập nhật " +
-            res.merged +
-            " đơn!",
+            " đơn mới từ Sale, tổng " +
+            res.totalClients +
+            " tiệm trên bảng!",
           "success"
         );
-      } else if (res.foundWon > 0) {
-        showToast("✓ Toàn bộ " + res.foundWon + " đơn Đã Chốt bên CRM Sale đều đã khớp 100%!", "info");
       } else {
         showToast(
-          "Hiện chưa có đơn Closed Won nào bên CRM Sale (Khi Sale bấm Chốt Thành Công, đơn sẽ tự đổ sang đây).",
-          "info"
+          "✅ Đã đồng bộ Online mới nhất (" +
+            res.totalClients +
+            " hồ sơ tiệm trên bảng khớp 100% giữa các máy)!",
+          "success"
         );
       }
     };
@@ -765,14 +779,28 @@ window.CRMUI.runJSXModule(String.raw`
                       setBridgeModalTab("bridge");
                       setBridgeModalOpen(true);
                     }}
-                    title="Bấm để cấu hình Đồng bộ Online 2 chiều & lấy Link chia sẻ cho Team"
-                    className="inline-flex items-center gap-1.5 text-[14.5px] font-extrabold px-3 py-0.5 rounded-full bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 transition"
+                    title="Bấm để xem trạng thái kết nối Server Online & lấy Link chia sẻ cho Team"
+                    className={[
+                      "inline-flex items-center gap-1.5 text-[14.5px] font-extrabold px-3 py-0.5 rounded-full border transition",
+                      bridgeStatus.onlineSyncState === "online" || bridgeStatus.firebaseConnected
+                        ? "bg-teal-50 hover:bg-teal-100 text-teal-800 border-teal-200"
+                        : bridgeStatus.onlineSyncState === "connecting"
+                        ? "bg-amber-50 text-amber-800 border-amber-200"
+                        : "bg-orange-50 hover:bg-orange-100 text-orange-800 border-orange-300"
+                    ].join(" ")}
                   >
-                    <span className="w-2.5 h-2.5 rounded-full bg-teal-500 dot-live-pulse" />
+                    <span
+                      className={[
+                        "w-2.5 h-2.5 rounded-full dot-live-pulse",
+                        bridgeStatus.onlineSyncState === "online" || bridgeStatus.firebaseConnected
+                          ? "bg-teal-500"
+                          : bridgeStatus.onlineSyncState === "connecting"
+                          ? "bg-amber-500"
+                          : "bg-orange-500"
+                      ].join(" ")}
+                    />
                     <span>
-                      {bridgeStatus.firebaseConnected
-                        ? "Cloud Live • 2 chiều"
-                        : "Nối 2 chiều Sale CRM"}
+                      {bridgeStatus.onlineSyncLabel || "Đồng bộ Online"}
                     </span>
                   </button>
                 </div>
@@ -818,11 +846,11 @@ window.CRMUI.runJSXModule(String.raw`
               <button
                 type="button"
                 onClick={handleSyncFromColdCallManual}
-                title="Tự động kéo toàn bộ khách Chốt Thành Công từ CRM Sale sang Cột 1 mà không cần nhập lại"
+                title="Kết nối Server Online, tải dữ liệu về máy mới & kéo toàn bộ khách Chốt Thành Công từ CRM Sale"
                 className="px-3.5 py-2 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-300 text-xs font-extrabold flex items-center gap-1.5 transition shadow-2xs"
               >
                 <Icon name="RefreshCw" size={14} className="text-teal-600" />
-                <span>Đồng bộ Đơn Sale</span>
+                <span>Đồng bộ Online ngay</span>
               </button>
 
               <button
