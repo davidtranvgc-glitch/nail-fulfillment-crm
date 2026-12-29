@@ -4,31 +4,31 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#1D39CF" />
-  <title>Simple CRM — Vận Hành &amp; CSKH Tiệm Nail Mỹ (Post-Sales &amp; Fulfillment)</title>
+  <title>Simple CRM — Hậu Mãi Marketing &amp; Hệ Thống POS Tiệm Nail Mỹ (Post-Sales &amp; Client Success)</title>
   <link rel="icon" type="image/webp" href="assets/logo.webp" />
 
-  <!-- Fonts đồng bộ 100% với Simple CRM Cold Call -->
+  <!-- Fonts đồng bộ 100% với Simple CRM -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=Nunito:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&family=Nunito:wght@500;600;700;800;900&display=swap" rel="stylesheet" />
 
-  <!-- Tailwind CSS (Cấu hình toàn bộ hệ thống cỡ chữ lớn hơn +30% rõ nét, thoáng mắt) -->
+  <!-- Tailwind CSS (Cỡ chữ rõ nét, thoáng mắt, tối ưu cho làm việc liên tục) -->
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
     tailwind.config = {
       theme: {
         fontSize: {
-          xs: ['0.975rem', { lineHeight: '1.42' }],     /* 15.6px (+30% từ 12px) */
-          sm: ['1.1375rem', { lineHeight: '1.46' }],    /* 18.2px (+30% từ 14px) */
-          base: ['1.3rem', { lineHeight: '1.5' }],      /* 20.8px (+30% từ 16px) */
-          lg: ['1.4625rem', { lineHeight: '1.42' }],    /* 23.4px (+30% từ 18px) */
-          xl: ['1.625rem', { lineHeight: '1.36' }],     /* 26.0px (+30% từ 20px) */
-          '2xl': ['1.95rem', { lineHeight: '1.28' }],   /* 31.2px (+30% từ 24px) */
-          '3xl': ['2.4375rem', { lineHeight: '1.22' }], /* 39.0px (+30% từ 30px) */
+          xs: ['0.9rem', { lineHeight: '1.4' }],
+          sm: ['1.02rem', { lineHeight: '1.45' }],
+          base: ['1.14rem', { lineHeight: '1.48' }],
+          lg: ['1.28rem', { lineHeight: '1.4' }],
+          xl: ['1.48rem', { lineHeight: '1.34' }],
+          '2xl': ['1.78rem', { lineHeight: '1.28' }],
+          '3xl': ['2.2rem', { lineHeight: '1.22' }]
         },
         extend: {
           fontFamily: {
-            sans: ['Nunito', 'Be Vietnam Pro', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'sans-serif'],
+            sans: ['Nunito', 'Be Vietnam Pro', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'sans-serif']
           },
           colors: {
             brand: {
@@ -36,26 +36,26 @@
               azure: '#2191FF',
               aqua: '#16CABD',
               navy: '#0F1F3D',
-              canvas: '#F3FAFF'
+              canvas: '#F8FAFC'
             }
           },
           boxShadow: {
-            'soft': '0 6px 20px rgba(29, 57, 207, 0.06)',
-            'card': '0 4px 14px rgba(15, 31, 61, 0.05)',
+            soft: '0 6px 20px rgba(29, 57, 207, 0.06)',
+            card: '0 4px 14px rgba(15, 31, 61, 0.05)',
             'card-hover': '0 10px 26px rgba(29, 57, 207, 0.11)',
-            'drawer': '-12px 0 44px rgba(15, 31, 61, 0.16)'
+            drawer: '-12px 0 44px rgba(15, 31, 61, 0.18)'
           }
         }
       }
     };
   </script>
 
-  <link rel="stylesheet" href="css/styles.css?v=20261230f" />
+  <link rel="stylesheet" href="css/styles.css?v=20261230v2" />
 
-  <!-- Firebase Realtime Database SDK (Dùng chung phòng Cloud trực tuyến với Simple CRM Cold Call) -->
+  <!-- Firebase Realtime Database SDK -->
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
-  <script src="js/firebase-config.js?v=20261230f"></script>
+  <script src="js/firebase-config.js?v=20261230v2"></script>
 
   <!-- React 18, Lucide Icons & Babel JSX Engine -->
   <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
@@ -66,23 +66,24 @@
 <body class="text-base text-slate-900 antialiased selection:bg-sky-200 selection:text-sky-900">
   <div id="root">
     <div style="min-height:100vh;display:flex;align-items:center;justify-content:center;padding:28px;">
-      <div style="background:#fff;border:1px solid #D7ECFA;border-radius:24px;padding:32px 40px;box-shadow:0 16px 40px rgba(29,57,207,0.09);text-align:center;max-width:520px;">
-        <div style="font-weight:800;font-size:22px;color:#0F1F3D;margin-bottom:8px;">Đang mở Simple CRM — Vận Hành &amp; CSKH...</div>
-        <div style="font-size:17px;color:#587094;">Đang đồng bộ bảng Kanban 3 cột &amp; cầu nối CRM Sale Cold Call</div>
+      <div style="background:#fff;border:1px solid #D7ECFA;border-radius:24px;padding:32px 40px;box-shadow:0 16px 40px rgba(29,57,207,0.09);text-align:center;max-width:540px;">
+        <div style="font-weight:800;font-size:21px;color:#0F1F3D;margin-bottom:8px;">Đang mở Simple CRM — Client Success...</div>
+        <div style="font-size:16px;color:#587094;">Đang tải 4 Góc nhìn (Kanban, Marketing, Support, Radar AM)</div>
       </div>
     </div>
   </div>
 
-  <!-- Tầng 1: Danh mục gói dịch vụ, Auto-Task Templates -->
-  <script src="js/catalog-and-seed.js?v=20261230f"></script>
+  <!-- Tầng 1: Danh mục gói dịch vụ, Múi giờ Mỹ & 8 Tiệm Nail Mẫu Thực Tế -->
+  <script src="js/catalog-and-seed.js?v=20261230v2"></script>
 
-  <!-- Tầng 2: Data Service & Multi-Device Online Sync Layer -->
-  <script src="js/data-service.js?v=20261230f"></script>
+  <!-- Tầng 2: Tách biệt DataService Layer (IndexedDB + Hostinger PHP / Cloud Sync) -->
+  <script src="js/data-service.js?v=20261230v2"></script>
 
-  <!-- Tầng 3: React UI Modules (+30% Typography Scale) -->
-  <script src="js/lucide-icons.js?v=20261230f"></script>
-  <script src="js/modals.js?v=20261230f"></script>
-  <script src="js/client-drawer.js?v=20261230f"></script>
-  <script src="js/app.js?v=20261230f"></script>
+  <!-- Tầng 3: React UI Modules (4 Workspace Views & 4-Tab Client Drawer) -->
+  <script src="js/lucide-icons.js?v=20261230v2"></script>
+  <script src="js/modals.js?v=20261230v2"></script>
+  <script src="js/client-drawer.js?v=20261230v2"></script>
+  <script src="js/workspace-views.js?v=20261230v2"></script>
+  <script src="js/app.js?v=20261230v2"></script>
 </body>
 </html>

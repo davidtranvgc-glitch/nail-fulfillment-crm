@@ -1,5 +1,5 @@
 // ==========================================================================
-// Bridge kết nối Lucide Icons sang React 18 Component (+25% Icon Scale tương xứng chữ +30%)
+// Bridge kết nối Lucide Icons & Tiện ích định dạng Ngày/Giờ Mỹ/USD sang React 18
 // ==========================================================================
 
 (function () {
@@ -16,9 +16,7 @@
       style
     } = props || {};
 
-    // Tự động phóng icon cân đối với hệ cỡ chữ +30%
-    const scaledSize = Math.round(Number(size || 16) * 1.25);
-
+    const scaledSize = Math.round(Number(size || 16) * 1.22);
     const registry = (window.lucide && window.lucide.icons) || {};
     const def = registry[name];
 
@@ -108,6 +106,44 @@
     );
   }
 
+  // Chuyển ISO -> YYYY-MM-DD cho <input type="date">
+  function toDateInputValue(isoStr) {
+    if (!isoStr) return "";
+    if (/^\d{4}-\d{2}-\d{2}$/.test(String(isoStr).trim())) {
+      return String(isoStr).trim();
+    }
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return "";
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return y + "-" + m + "-" + day;
+  }
+
+  // Chuyển YYYY-MM-DD -> ISO chuẩn (12:00 trưa để không lệch ngày do múi giờ)
+  function fromDateInputValue(ymdStr) {
+    if (!ymdStr) return null;
+    const clean = String(ymdStr).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+      return new Date(clean + "T12:00:00").toISOString();
+    }
+    const d = new Date(clean);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+
+  function formatSalonLocalClock(ianaTz) {
+    try {
+      return new Date().toLocaleTimeString("en-US", {
+        timeZone: ianaTz || "America/New_York",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true
+      });
+    } catch (_) {
+      return "";
+    }
+  }
+
   async function copyTextToClipboard(text) {
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -159,6 +195,9 @@
     formatUSD,
     formatDateVN,
     formatDateTimeVN,
+    toDateInputValue,
+    fromDateInputValue,
+    formatSalonLocalClock,
     copyTextToClipboard,
     runJSXModule,
     components: {}

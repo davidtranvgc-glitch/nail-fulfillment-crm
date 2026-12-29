@@ -101,7 +101,7 @@
   }
 
   async function pushClosedWonDeal(lead, extra = {}) {
-    if (!lead) return;
+    if (!lead || lead.isDemo || String(lead.id || "").startsWith("DEMO_")) return;
     const payload = buildHandoverPayload(lead, extra);
 
     // 1. Lưu vào Outbox LocalStorage dùng chung Origin (GitHub Pages / Local)
@@ -140,6 +140,82 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
+        }).catch(() => {});
+      } catch (_) {}
+    }
+  }
+
+  async function revokeClosedWonDeal(lead) {
+    if (!lead) return;
+    const extId = String(lead.id || "").trim();
+    const normPhone = normalizePhone10(lead.phone);
+
+    // 1. Xóa ngay khỏi Outbox & Status Map trên LocalStorage
+    try {
+      const rawOut = localStorage.getItem(LS_WON_OUTBOX_KEY);
+      if (rawOut) {
+        const outMap = JSON.parse(rawOut) || {};
+        if (extId) delete outMap[extId];
+        if (normPhone) delete outMap[normPhone];
+        for (const k of Object.keys(outMap)) {
+          const it = outMap[k];
+          if (it && ((extId && it.external_lead_id === extId) || (normPhone && normalizePhone10(it.phone) === normPhone))) {
+            delete outMap[k];
+          }
+        }
+        localStorage.setItem(LS_WON_OUTBOX_KEY, JSON.stringify(outMap));
+      }
+    } catch (_) {}
+
+    try {
+      const rawSt = localStorage.getItem(LS_FULFILLMENT_STATUS_MAP);
+      if (rawSt) {
+        const stMap = JSON.parse(rawSt) || {};
+        if (extId) delete stMap["id:" + extId];
+        if (normPhone) delete stMap["phone:" + normPhone];
+        localStorage.setItem(LS_FULFILLMENT_STATUS_MAP, JSON.stringify(stMap));
+      }
+    } catch (_) {}
+
+    // 2. Bắn tín hiệu gỡ tức thì (< 5ms) sang tab CRM Nội Bộ đang mở
+    if (bridgeChannel) {
+      try {
+        bridgeChannel.postMessage({
+          type: "REVOKE_CLOSED_WON_DEAL",
+          external_lead_id: extId,
+          phone: normPhone
+        });
+      } catch (_) {}
+    }
+
+    // 3. Gọi API thu hồi hồ sơ trên Server đồng bộ Online & cổng 8896 Nội Bộ
+    const revokePayload = JSON.stringify({ external_lead_id: extId, phone: normPhone });
+    try {
+      const srvBase = (window.NailCRMDB && typeof window.NailCRMDB.getServerBaseUrl === "function")
+        ? (window.NailCRMDB.getServerBaseUrl() || "").trim().replace(/\/+$/, "")
+        : "";
+      const isGhPages = (window.location.hostname || "").endsWith("github.io");
+      if (srvBase) {
+        fetch(`${srvBase}/api/fulfillment-revoke`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: revokePayload
+        }).catch(() => {});
+      } else if (!isGhPages && window.location.protocol !== "file:") {
+        fetch("/api/fulfillment-revoke", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: revokePayload
+        }).catch(() => {});
+      }
+    } catch (_) {}
+
+    if (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost" || window.location.protocol === "file:") {
+      try {
+        fetch("http://127.0.0.1:8896/api/webhook/revoke-deal", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: revokePayload
         }).catch(() => {});
       } catch (_) {}
     }
@@ -255,6 +331,7 @@
   window.NailFulfillmentBridge = {
     getFulfillmentAppUrl,
     pushClosedWonDeal,
+    revokeClosedWonDeal,
     getFulfillmentStatus,
     renderFulfillmentBadgeHtml,
     onReverseUpdate: (fn) => {
