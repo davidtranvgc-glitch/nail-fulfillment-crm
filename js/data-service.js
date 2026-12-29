@@ -45,8 +45,10 @@
   let syncChannel = null;
   let bridgeChannel = null;
 
-  // Trạng thái kết nối Server Online / Tunnel / Cloud
-  let activeServerBase = ""; // VD: "http://127.0.0.1:8895" hoặc "https://xxxx.trycloudflare.com"
+  // Trạng thái kết nối Server Online / Hostinger PHP / Tunnel / Cloud
+  let activeServerBase = ""; // "" (cùng origin Hostinger PHP) hoặc "http://127.0.0.1:8895" / "https://..."
+  let hasActiveServer = false;
+  let activeApiType = "none"; // "php" | "ps" | "none"
   let onlineSyncState = "connecting"; // "connecting" | "online" | "local"
   let onlineSyncLabel = "Đang kết nối đồng bộ...";
   let lastKnownFulfillRev = 0;
@@ -238,16 +240,21 @@
   function getColdCallAppUrl(leadId) {
     let base = "http://127.0.0.1:8895/";
     const host = window.location.hostname || "";
-    if (host.endsWith("github.io")) {
+    const path = window.location.pathname || "";
+    if (path.includes("/ops/") || path.endsWith("/ops") || activeApiType === "php") {
+      base = "../sale/";
+    } else if (host.endsWith("github.io")) {
       base = window.location.origin + "/nailflow-crm/";
     } else if (window.location.protocol === "file:") {
       base = "../nail-sales-crm/index.html";
+    } else if (host && host !== "127.0.0.1" && host !== "localhost") {
+      base = "../sale/";
     }
     const qs = new URLSearchParams();
-    if (bridgeConfig.firebaseDbUrl) {
+    if (bridgeConfig.firebaseDbUrl && activeApiType !== "php") {
       qs.set("cloud", bridgeConfig.firebaseDbUrl);
       qs.set("room", bridgeConfig.firebaseRoom || "nailflow-7445-main");
-    } else if (activeServerBase && /^https:\/\//i.test(activeServerBase)) {
+    } else if (activeServerBase && /^https:\/\//i.test(activeServerBase) && activeApiType !== "php") {
       qs.set("relay", activeServerBase);
     }
     const queryStr = qs.toString() ? "?" + qs.toString() : "";
@@ -451,9 +458,30 @@
     return found;
   }
 
-  async function probeFulfillmentEndpoint(baseCandidate, timeoutMs) {
-    const clean = String(baseCandidate || "").trim().replace(/\/+$/, "");
-    const pingUrl = clean ? clean + "/api/ping" : "/api/ping";
+  function getFulfillmentSyncEndpoint(queryStr) {
+    if (activeApiType === "php") {
+      const basePhp = activeServerBase ? activeServerBase + "/api.php?action=fulfillment_sync" : "api.php?action=fulfillment_sync";
+      return queryStr ? basePhp + "&" + queryStr : basePhp;
+    }
+    const basePs = (activeServerBase || "") + "/api/fulfillment-sync";
+    return queryStr ? basePs + "?" + queryStr : basePs;
+  }
+
+  function getFulfillmentReverseEndpoint() {
+    if (activeApiType === "php") {
+      return activeServerBase ? activeServerBase + "/api.php?action=fulfillment_reverse" : "api.php?action=fulfillment_reverse";
+    }
+    return (activeServerBase || "") + "/api/fulfillment-reverse";
+  }
+
+  function getSalesSyncEndpoint() {
+    if (activeApiType === "php") {
+      return activeServerBase ? activeServerBase + "/api.php?action=sync&since=0" : "api.php?action=sync&since=0";
+    }
+    return (activeServerBase || "") + "/api/online-sync?since=0";
+  }
+
+  async function tryFetchPingJson(pingUrl, timeoutMs) {
     try {
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs || 3500) : null;
@@ -464,11 +492,35 @@
       if (timer) clearTimeout(timer);
       if (res.ok && (res.headers.get("content-type") || "").includes("application/json")) {
         const info = await res.json();
-        if (info && info.ok) {
-          return { base: clean, info };
-        }
+        if (info && info.ok) return info;
       }
     } catch (_) {}
+    return null;
+  }
+
+  async function probeFulfillmentEndpoint(baseCandidate, timeoutMs) {
+    const clean = String(baseCandidate || "").trim().replace(/\/+$/, "");
+    const isLocalOrTunnel =
+      clean.includes("127.0.0.1") ||
+      clean.includes("localhost") ||
+      clean.includes(".trycloudflare.com");
+
+    // 1. Ưu tiên dò Hostinger PHP (api.php?action=ping) khi chạy trên Hosting hoặc domain riêng
+    if (!isLocalOrTunnel) {
+      const phpUrl = clean ? clean + "/api.php?action=ping" : "api.php?action=ping";
+      const phpInfo = await tryFetchPingJson(phpUrl, timeoutMs || 3500);
+      if (phpInfo) {
+        return { base: clean, apiType: "php", info: phpInfo };
+      }
+    }
+
+    // 2. Dò cổng PowerShell / Node (/api/ping)
+    const psUrl = clean ? clean + "/api/ping" : "/api/ping";
+    const psInfo = await tryFetchPingJson(psUrl, timeoutMs || 3500);
+    if (psInfo) {
+      return { base: clean, apiType: psInfo.mode === "server_php" ? "php" : "ps", info: psInfo };
+    }
+
     return null;
   }
 
@@ -479,7 +531,7 @@
   }
 
   async function discoverAndSyncOnlineServer(forceReprobe = false) {
-    if (!forceReprobe && activeServerBase) {
+    if (!forceReprobe && hasActiveServer) {
       await syncWithOnlineServer(false);
       return activeServerBase;
     }
@@ -489,48 +541,58 @@
       fbAttached ? "Firebase Cloud Live" : "Đang kết nối Server Online..."
     );
 
-    const urlParams = new URLSearchParams(window.location.search);
-    const paramRelay = (urlParams.get("relay") || "").trim().replace(/\/+$/, "");
-    const savedRelay = (localStorage.getItem(LS_SHARED_RELAY_URL) || bridgeConfig.relayServerUrl || "").trim().replace(/\/+$/, "");
-    const ghRelays = await fetchLiveRelayUrlsFromGithub();
-
     const isGithubPages = (window.location.hostname || "").endsWith("github.io");
-    const isHttpLocal = window.location.protocol.startsWith("http") && !isGithubPages;
-
-    // Ưu tiên cổng 8895 (Server trung tâm nối chung với Cloudflare Tunnel & Cold Call CRM) để mọi trình duyệt và mọi máy đều dùng chung 1 kho duy nhất!
-    const candidates = [];
-    if (paramRelay) candidates.push(paramRelay);
-    candidates.push("http://127.0.0.1:8895");
-    for (const gr of ghRelays) {
-      if (!candidates.includes(gr)) candidates.push(gr);
-    }
-    if (savedRelay && !candidates.includes(savedRelay)) candidates.push(savedRelay);
-    if (isHttpLocal) candidates.push("");
-    candidates.push("http://127.0.0.1:8896");
+    const isHttpSameOrigin = window.location.protocol.startsWith("http") && !isGithubPages;
 
     let connected = null;
-    for (const cand of candidates) {
-      if (cand !== "" && !/^https?:\/\//i.test(cand)) continue;
-      // Nếu trang đang chạy trên HTTPS (GitHub Pages), trình duyệt cho phép gọi tới http://127.0.0.1 (Loopback) hoặc https://...
-      const isLocalLoopback = cand.includes("127.0.0.1") || cand.includes("localhost");
-      const hit = await probeFulfillmentEndpoint(cand, isLocalLoopback ? 1300 : 4200);
-      if (hit) {
-        connected = hit;
-        break;
+
+    // ƯU TIÊN SỐ 1: Nếu đang chạy trực tiếp trên Hostinger (/crm/ops/) -> Kết nối api.php ngay lập tức (< 50ms)!
+    if (isHttpSameOrigin) {
+      connected = await probeFulfillmentEndpoint("", 3500);
+    }
+
+    if (!connected) {
+      const urlParams = new URLSearchParams(window.location.search);
+      const paramRelay = (urlParams.get("relay") || "").trim().replace(/\/+$/, "");
+      const savedRelay = (localStorage.getItem(LS_SHARED_RELAY_URL) || bridgeConfig.relayServerUrl || "").trim().replace(/\/+$/, "");
+      const ghRelays = await fetchLiveRelayUrlsFromGithub();
+
+      const candidates = [];
+      if (paramRelay) candidates.push(paramRelay);
+      if (!window.location.protocol.startsWith("https:")) {
+        candidates.push("http://127.0.0.1:8895");
+      }
+      if (savedRelay && !candidates.includes(savedRelay)) candidates.push(savedRelay);
+      for (const gr of ghRelays) {
+        if (!candidates.includes(gr)) candidates.push(gr);
+      }
+      if (!window.location.protocol.startsWith("https:")) {
+        candidates.push("http://127.0.0.1:8896");
+      }
+
+      for (const cand of candidates) {
+        if (cand !== "" && !/^https?:\/\//i.test(cand)) continue;
+        const isLocalLoopback = cand.includes("127.0.0.1") || cand.includes("localhost");
+        const hit = await probeFulfillmentEndpoint(cand, isLocalLoopback ? 1300 : 4200);
+        if (hit) {
+          connected = hit;
+          break;
+        }
       }
     }
 
     if (connected) {
       activeServerBase = connected.base;
+      hasActiveServer = true;
+      activeApiType = connected.apiType || "ps";
       consecutiveSyncFailures = 0;
 
-      // Lưu lại địa chỉ HTTPS Tunnel để lần mở sau kết nối tức thì
       const discoveredHttps =
         (connected.base && /^https:\/\//i.test(connected.base) ? connected.base : "") ||
         (connected.info && connected.info.publicUrl && /^https:\/\//i.test(connected.info.publicUrl)
           ? connected.info.publicUrl.trim().replace(/\/+$/, "")
           : "");
-      if (discoveredHttps) {
+      if (discoveredHttps && activeApiType !== "php") {
         try {
           localStorage.setItem(LS_SHARED_RELAY_URL, discoveredHttps);
           bridgeConfig.relayServerUrl = discoveredHttps;
@@ -540,7 +602,9 @@
       const isTunnel = activeServerBase.startsWith("https://");
       updateOnlineSyncBadge(
         "online",
-        fbAttached
+        activeApiType === "php"
+          ? "Hostinger Realtime 24/7"
+          : fbAttached
           ? "Cloud + Server Realtime"
           : isTunnel
           ? "Online Realtime Live"
@@ -554,10 +618,12 @@
     }
 
     activeServerBase = "";
+    hasActiveServer = false;
+    activeApiType = "none";
     if (fbAttached) {
       updateOnlineSyncBadge("online", "Firebase Cloud Live");
     } else {
-      updateOnlineSyncBadge("local", "Lưu cục bộ (Chờ bật Link Online)");
+      updateOnlineSyncBadge("local", "Lưu cục bộ (Chờ kết nối Server)");
     }
     startOnlinePollingLoop();
     return "";
@@ -591,10 +657,8 @@
   }
 
   async function flushPendingDeltaToServer() {
-    if (!activeServerBase && window.location.hostname.endsWith("github.io")) return false;
-    const syncUrl = activeServerBase
-      ? activeServerBase + "/api/fulfillment-sync"
-      : "/api/fulfillment-sync";
+    if (!hasActiveServer) return false;
+    const syncUrl = getFulfillmentSyncEndpoint("");
 
     const upsertList = Object.values(pendingDelta.upserts || {});
     const deletedList = Object.keys(pendingDelta.deletedIds || {});
@@ -651,7 +715,7 @@
 
   async function syncWithOnlineServer(forceFullPull = false) {
     if (isPullingOrPushing) return { synced: false };
-    if (!activeServerBase && window.location.hostname.endsWith("github.io")) {
+    if (!hasActiveServer) {
       return { synced: false };
     }
 
@@ -663,15 +727,9 @@
       // 2. Kéo dữ liệu mới từ Server trung tâm về (Pull-First cho máy mới đăng nhập!)
       const sinceRev = forceFullPull ? 0 : lastKnownFulfillRev;
       const salesSince = forceFullPull ? 0 : lastKnownSalesRev;
-      const base = activeServerBase || "";
-      const url =
-        base +
-        "/api/fulfillment-sync?since=" +
-        sinceRev +
-        "&salesSince=" +
-        salesSince +
-        "&t=" +
-        Date.now();
+      const url = getFulfillmentSyncEndpoint(
+        "since=" + sinceRev + "&salesSince=" + salesSince + "&t=" + Date.now()
+      );
 
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
@@ -685,6 +743,7 @@
         consecutiveSyncFailures += 1;
         if (consecutiveSyncFailures >= 2) {
           activeServerBase = "";
+          hasActiveServer = false;
           updateOnlineSyncBadge("connecting", "Đang dò lại cổng Online...");
         }
         return { synced: false };
@@ -791,7 +850,7 @@
       }
 
       // Kiểm tra thêm hàng đợi Webhook cục bộ nếu đang kết nối cổng 8896
-      if (activeServerBase.includes("8896") || (!activeServerBase && window.location.port === "8896")) {
+      if (activeApiType === "ps" && (activeServerBase.includes("8896") || (!activeServerBase && window.location.port === "8896"))) {
         await pullWebhookQueueFromLocal8896();
       }
 
@@ -810,7 +869,7 @@
   function startOnlinePollingLoop() {
     if (onlinePollTimer) clearInterval(onlinePollTimer);
     onlinePollTimer = setInterval(async () => {
-      if (activeServerBase) {
+      if (hasActiveServer) {
         await syncWithOnlineServer(false);
       } else {
         await discoverAndSyncOnlineServer(true);
@@ -859,7 +918,7 @@
       await writeLocalOnly(memoryClients);
 
       // Đẩy mọi thay đổi tồn đọng & đồng bộ hai chiều với Server Online / Cloud
-      if (activeServerBase) {
+      if (hasActiveServer) {
         await syncWithOnlineServer(reason === "manual_click");
       } else {
         await discoverAndSyncOnlineServer(true);
@@ -1002,9 +1061,9 @@
       } catch (_) {}
     }
 
-    if (activeServerBase && client.external_lead_id) {
+    if (hasActiveServer && client.external_lead_id) {
       try {
-        await fetch(activeServerBase + "/api/fulfillment-reverse", {
+        await fetch(getFulfillmentReverseEndpoint(), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(snap)
@@ -1119,7 +1178,7 @@
 
     // Nếu người dùng bấm đồng bộ thủ công -> ép kết nối & kéo toàn bộ dữ liệu từ Server Online về trước!
     if (!silent) {
-      if (activeServerBase) {
+      if (hasActiveServer) {
         await syncWithOnlineServer(true);
       } else {
         await discoverAndSyncOnlineServer(true);
@@ -1180,9 +1239,9 @@
       }
     }
 
-    if (activeServerBase) {
+    if (hasActiveServer) {
       try {
-        const res = await fetch(activeServerBase + "/api/online-sync?since=0", { cache: "no-store" });
+        const res = await fetch(getSalesSyncEndpoint(), { cache: "no-store" });
         if (res.ok) {
           const data = await res.json();
           const leadsObj = (data && data.leads) || {};
@@ -1266,7 +1325,7 @@
       totalClients: memoryClients.length,
       created,
       merged,
-      onlineConnected: Boolean(activeServerBase || fbAttached)
+      onlineConnected: Boolean(hasActiveServer || fbAttached)
     };
   }
 
@@ -2338,7 +2397,8 @@
   function getBridgeStatus() {
     return {
       config: { ...bridgeConfig },
-      activeServerBase,
+      activeServerBase: hasActiveServer ? (activeServerBase || window.location.origin) : "",
+      activeApiType,
       onlineSyncState,
       onlineSyncLabel,
       firebaseConnected: fbAttached,

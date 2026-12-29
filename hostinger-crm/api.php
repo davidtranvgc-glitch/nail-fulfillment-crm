@@ -1,0 +1,1590 @@
+<?php
+/**
+ * Simple CRM Suite (Hostinger Unified Edition) — /crm/api.php
+ * Trạm PHP Trung Tâm Đồng Bộ 2 Chiều Realtime 24/7 cho:
+ *   - /crm/sale/ (CRM Sale Cold Call)
+ *   - /crm/ops/  (CRM Vận Hành & Chăm Sóc Sau Chốt Đơn)
+ * Tích hợp:
+ *   1. Bảo mật Mã PIN Nội Bộ (Mặc định: 219920) trên toàn bộ API & Cookie HttpOnly
+ *   2. Khóa tệp nguyên tử flock(LOCK_EX) chống xung đột ghi đồng thời + Sao lưu tự động 90 ngày
+ *   3. Cầu nối 2 chiều tự động: Closed Won (Sale -> Ops) & Tiến độ Vận hành/Upsell (Ops -> Sale)
+ *   4. Cổng Auto-Update OTA từ GitHub: Mỗi khi cập nhật tính năng mới, Hostinger tự động kéo về an toàn (giữ nguyên 100% /crm/data/)
+ *   5. Gửi/Nhận Email Hóa đơn SMTP/IMAP Hostinger & Trợ lý AI
+ */
+
+header('Content-Type: application/json; charset=utf-8');
+if (!empty($_SERVER['HTTP_ORIGIN'])) {
+    header('Access-Control-Allow-Origin: ' . $_SERVER['HTTP_ORIGIN']);
+    header('Access-Control-Allow-Credentials: true');
+} else {
+    header('Access-Control-Allow-Origin: *');
+}
+header('Access-Control-Allow-Private-Network: true');
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, X-CRM-Pin, X-CRM-Token');
+header('Cache-Control: no-cache, no-store, must-revalidate');
+
+if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    http_response_code(200);
+    exit;
+}
+
+$rootCrmDir = __DIR__;
+$dataDir = $rootCrmDir . DIRECTORY_SEPARATOR . 'data';
+if (!is_dir($dataDir)) {
+    @mkdir($dataDir, 0755, true);
+}
+
+// Tự động bảo vệ thư mục data nếu chưa có .htaccess
+$dataHtaccess = $dataDir . DIRECTORY_SEPARATOR . '.htaccess';
+if (!file_exists($dataHtaccess)) {
+    @file_put_contents($dataHtaccess, "<IfModule mod_authz_core.c>\n  Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n  Order allow,deny\n  Deny from all\n</IfModule>\n");
+}
+
+$dbFile          = $dataDir . DIRECTORY_SEPARATOR . 'shared-online-db.json';
+$fulfillDbFile   = $dataDir . DIRECTORY_SEPARATOR . 'fulfillment-online-db.json';
+$smtpFile        = $dataDir . DIRECTORY_SEPARATOR . 'smtp-config.local.json';
+$mediaFile       = $dataDir . DIRECTORY_SEPARATOR . 'media-library.json';
+$aiCfgFile       = $dataDir . DIRECTORY_SEPARATOR . 'ai-config.local.json';
+$aiKbFile        = $dataDir . DIRECTORY_SEPARATOR . 'ai-knowledge.json';
+$pinCfgFile      = $dataDir . DIRECTORY_SEPARATOR . 'pin-config.local.json';
+$otaStateFile    = $dataDir . DIRECTORY_SEPARATOR . 'ota-check-state.json';
+$otaVersionFile  = $rootCrmDir . DIRECTORY_SEPARATOR . 'ota-version.json';
+$dailyBackupDir  = $dataDir . DIRECTORY_SEPARATOR . 'daily-backups';
+if (!is_dir($dailyBackupDir)) {
+    @mkdir($dailyBackupDir, 0755, true);
+}
+
+$OTA_MANIFEST_GH_API = 'https://api.github.com/repos/davidtranvgc-glitch/nail-fulfillment-crm/contents/hostinger-crm/ota-manifest.json';
+$OTA_MANIFEST_RAW    = 'https://raw.githubusercontent.com/davidtranvgc-glitch/nail-fulfillment-crm/main/hostinger-crm/ota-manifest.json';
+
+function getExpectedPinCode($pinCfgFile) {
+    $pin = '219920';
+    if (file_exists($pinCfgFile)) {
+        $dec = json_decode((string)@file_get_contents($pinCfgFile), true);
+        if (is_array($dec) && !empty($dec['pin'])) {
+            $pin = trim((string)$dec['pin']);
+        }
+    }
+    return $pin;
+}
+
+function getCurrentBuildId($otaVersionFile) {
+    if (file_exists($otaVersionFile)) {
+        $dec = json_decode((string)@file_get_contents($otaVersionFile), true);
+        if (is_array($dec) && !empty($dec['buildId'])) {
+            return (string)$dec['buildId'];
+        }
+    }
+    return '20261230-initial';
+}
+
+$expectedPin   = getExpectedPinCode($pinCfgFile);
+$expectedToken = hash('sha256', 'simplecrm_pin_v1:' . $expectedPin);
+$action        = isset($_GET['action']) ? trim((string)$_GET['action']) : 'sync';
+
+$isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+    || (isset($_SERVER['SERVER_PORT']) && (int)$_SERVER['SERVER_PORT'] === 443)
+    || (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https');
+$scheme = $isHttps ? 'https' : 'http';
+$host = isset($_SERVER['HTTP_HOST']) ? $_SERVER['HTTP_HOST'] : 'localhost';
+$scriptDir = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '/crm/api.php')), '/');
+if (substr($scriptDir, -5) === '/sale') {
+    $crmBaseWebPath = substr($scriptDir, 0, -5);
+} elseif (substr($scriptDir, -4) === '/ops') {
+    $crmBaseWebPath = substr($scriptDir, 0, -4);
+} else {
+    $crmBaseWebPath = $scriptDir;
+}
+$publicUrl = $scheme . '://' . $host . ($crmBaseWebPath !== '' ? $crmBaseWebPath : '') . '/';
+
+// ==================== 1. XÁC THỰC MÃ PIN NỘI BỘ (219920) ====================
+function setPinAuthCookie($token, $isHttps, $ttlSeconds) {
+    $expire = $ttlSeconds > 0 ? (time() + $ttlSeconds) : (time() - 3600);
+    if (PHP_VERSION_ID >= 70300) {
+        setcookie('simple_crm_auth', $token, [
+            'expires'  => $expire,
+            'path'     => '/',
+            'secure'   => $isHttps,
+            'httponly' => true,
+            'samesite' => 'Lax'
+        ]);
+    } else {
+        setcookie('simple_crm_auth', $token, $expire, '/; SameSite=Lax', '', $isHttps, true);
+    }
+}
+
+if ($action === 'verify_pin') {
+    $in = json_decode((string)file_get_contents('php://input'), true);
+    if (!is_array($in)) $in = [];
+    $pinIn = isset($in['pin']) ? trim((string)$in['pin']) : (isset($_SERVER['HTTP_X_CRM_PIN']) ? trim((string)$_SERVER['HTTP_X_CRM_PIN']) : '');
+    $tokIn = isset($in['token']) ? trim((string)$in['token']) : (isset($_SERVER['HTTP_X_CRM_TOKEN']) ? trim((string)$_SERVER['HTTP_X_CRM_TOKEN']) : '');
+
+    $valid = false;
+    if ($tokIn !== '' && hash_equals($expectedToken, $tokIn)) {
+        $valid = true;
+    } elseif ($pinIn !== '' && hash_equals($expectedPin, $pinIn)) {
+        $valid = true;
+    }
+
+    if ($valid) {
+        setPinAuthCookie($expectedToken, $isHttps, 2592000); // 30 ngày
+        echo json_encode([
+            'ok'      => true,
+            'token'   => $expectedToken,
+            'buildId' => getCurrentBuildId($otaVersionFile)
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    usleep(250000);
+    http_response_code(401);
+    echo json_encode([
+        'ok'    => false,
+        'error' => 'Mã PIN nội bộ không chính xác.'
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'logout_pin') {
+    setPinAuthCookie('', $isHttps, -3600);
+    echo json_encode(['ok' => true], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+function isRequestAuthenticated($expectedPin, $expectedToken) {
+    $hdrToken = isset($_SERVER['HTTP_X_CRM_TOKEN']) ? trim((string)$_SERVER['HTTP_X_CRM_TOKEN']) : '';
+    if ($hdrToken !== '' && hash_equals($expectedToken, $hdrToken)) return true;
+
+    $hdrPin = isset($_SERVER['HTTP_X_CRM_PIN']) ? trim((string)$_SERVER['HTTP_X_CRM_PIN']) : '';
+    if ($hdrPin !== '' && hash_equals($expectedPin, $hdrPin)) return true;
+
+    $cookieTok = isset($_COOKIE['simple_crm_auth']) ? trim((string)$_COOKIE['simple_crm_auth']) : '';
+    if ($cookieTok !== '' && hash_equals($expectedToken, $cookieTok)) return true;
+
+    $qTok = isset($_GET['auth_token']) ? trim((string)$_GET['auth_token']) : '';
+    if ($qTok !== '' && hash_equals($expectedToken, $qTok)) return true;
+
+    return false;
+}
+
+if (!isRequestAuthenticated($expectedPin, $expectedToken)) {
+    http_response_code(401);
+    echo json_encode([
+        'ok'          => false,
+        'pinRequired' => true,
+        'error'       => 'Yêu cầu mở khóa Mã PIN nội bộ để đồng bộ dữ liệu.'
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+// ==================== 2. ĐỌC / GHI NGUYÊN TỬ VỚI FLOCK(LOCK_EX) ====================
+function normalizePhone10Php($raw) {
+    $d = preg_replace('/\D+/', '', (string)$raw);
+    if (strlen($d) === 11 && substr($d, 0, 1) === '1') {
+        return substr($d, 1);
+    }
+    if (strlen($d) > 10) {
+        return substr($d, -10);
+    }
+    return $d;
+}
+
+function defaultSalesDb() {
+    return [
+        'revision'   => 1,
+        'updatedAt'  => gmdate('c'),
+        'leads'      => [],
+        'deletedIds' => [],
+        'salesTeam'  => ['Leon', 'Sully']
+    ];
+}
+
+function defaultFulfillDb() {
+    return [
+        'revision'   => 1,
+        'updatedAt'  => gmdate('c'),
+        'clients'    => [],
+        'deletedIds' => []
+    ];
+}
+
+function readSharedDb($file) {
+    $def = defaultSalesDb();
+    if (!file_exists($file)) return $def;
+    $fp = @fopen($file, 'r');
+    if (!$fp) return $def;
+    flock($fp, LOCK_SH);
+    $raw = stream_get_contents($fp);
+    flock($fp, LOCK_UN);
+    fclose($fp);
+    $dec = json_decode((string)$raw, true);
+    if (!is_array($dec)) return $def;
+    $dec['revision']   = isset($dec['revision']) ? (int)$dec['revision'] : 1;
+    $dec['leads']      = (isset($dec['leads']) && is_array($dec['leads'])) ? $dec['leads'] : [];
+    $dec['deletedIds'] = (isset($dec['deletedIds']) && is_array($dec['deletedIds'])) ? $dec['deletedIds'] : [];
+    $dec['salesTeam']  = (isset($dec['salesTeam']) && is_array($dec['salesTeam']) && count($dec['salesTeam']) > 0) ? $dec['salesTeam'] : ['Leon', 'Sully'];
+    return $dec;
+}
+
+function readFulfillDb($file) {
+    $def = defaultFulfillDb();
+    if (!file_exists($file)) return $def;
+    $fp = @fopen($file, 'r');
+    if (!$fp) return $def;
+    flock($fp, LOCK_SH);
+    $raw = stream_get_contents($fp);
+    flock($fp, LOCK_UN);
+    fclose($fp);
+    $dec = json_decode((string)$raw, true);
+    if (!is_array($dec)) return $def;
+    $dec['revision']   = isset($dec['revision']) ? (int)$dec['revision'] : 1;
+    $dec['clients']    = (isset($dec['clients']) && is_array($dec['clients'])) ? $dec['clients'] : [];
+    $dec['deletedIds'] = (isset($dec['deletedIds']) && is_array($dec['deletedIds'])) ? $dec['deletedIds'] : [];
+    return $dec;
+}
+
+function mutateJsonLocked($file, $defaultState, $callback) {
+    $fp = @fopen($file, 'c+');
+    if (!$fp) return $defaultState;
+    flock($fp, LOCK_EX);
+    rewind($fp);
+    $raw = stream_get_contents($fp);
+    $state = json_decode((string)$raw, true);
+    if (!is_array($state)) {
+        $state = $defaultState;
+    } else {
+        foreach ($defaultState as $k => $v) {
+            if (!isset($state[$k]) || (is_array($v) && !is_array($state[$k]))) {
+                $state[$k] = $v;
+            }
+        }
+    }
+    $shouldWrite = $callback($state);
+    if ($shouldWrite) {
+        $encoded = json_encode([
+            'revision'   => (int)($state['revision'] ?? 1),
+            'updatedAt'  => $state['updatedAt'] ?? gmdate('c'),
+            'salesTeam'  => $state['salesTeam'] ?? null,
+            'leads'      => isset($state['leads']) ? (empty($state['leads']) ? new stdClass() : $state['leads']) : null,
+            'clients'    => isset($state['clients']) ? (empty($state['clients']) ? new stdClass() : $state['clients']) : null,
+            'deletedIds' => empty($state['deletedIds']) ? new stdClass() : $state['deletedIds']
+        ], JSON_UNESCAPED_UNICODE);
+        // Lọc bỏ các khóa null không thuộc loại DB tương ứng
+        $cleanArr = json_decode($encoded, true);
+        if (!array_key_exists('leads', $defaultState)) {
+            unset($cleanArr['leads'], $cleanArr['salesTeam']);
+        }
+        if (!array_key_exists('clients', $defaultState)) {
+            unset($cleanArr['clients']);
+        }
+        if (isset($cleanArr['leads']) && empty($cleanArr['leads'])) $cleanArr['leads'] = new stdClass();
+        if (isset($cleanArr['clients']) && empty($cleanArr['clients'])) $cleanArr['clients'] = new stdClass();
+        if (empty($cleanArr['deletedIds'])) $cleanArr['deletedIds'] = new stdClass();
+
+        ftruncate($fp, 0);
+        rewind($fp);
+        fwrite($fp, json_encode($cleanArr, JSON_UNESCAPED_UNICODE));
+        fflush($fp);
+    }
+    flock($fp, LOCK_UN);
+    fclose($fp);
+    return $state;
+}
+
+// ==================== 3. AUTO-UPDATE OTA TỪ GITHUB -> HOSTINGER ====================
+function httpGetUrlPhp($url, $timeoutSec = 6, $isGithubApi = false) {
+    $headers = [
+        'User-Agent: SimpleCRM-Hostinger-Updater/2.0',
+        'Cache-Control: no-cache'
+    ];
+    if ($isGithubApi) {
+        $headers[] = 'Accept: application/vnd.github.v3+json';
+    }
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_HTTPHEADER     => $headers,
+            CURLOPT_CONNECTTIMEOUT => min(4, $timeoutSec),
+            CURLOPT_TIMEOUT        => $timeoutSec,
+            CURLOPT_SSL_VERIFYPEER => true
+        ]);
+        $body = curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        if ($code >= 200 && $code < 300 && is_string($body) && $body !== '') {
+            return $body;
+        }
+    }
+    $ctx = stream_context_create([
+        'http' => [
+            'method'  => 'GET',
+            'header'  => implode("\r\n", $headers) . "\r\n",
+            'timeout' => $timeoutSec
+        ]
+    ]);
+    $raw = @file_get_contents($url, false, $ctx);
+    return (is_string($raw) && $raw !== '') ? $raw : null;
+}
+
+function fetchRemoteOtaManifest($ghApiUrl, $rawUrl, $timeoutSec = 5) {
+    $apiRaw = httpGetUrlPhp($ghApiUrl . '?t=' . time(), $timeoutSec, true);
+    if ($apiRaw) {
+        $meta = json_decode($apiRaw, true);
+        if (is_array($meta) && !empty($meta['content'])) {
+            $decodedStr = base64_decode(preg_replace('/\s+/', '', (string)$meta['content']));
+            $manifest = json_decode((string)$decodedStr, true);
+            if (is_array($manifest) && !empty($manifest['buildId']) && !empty($manifest['files'])) {
+                return $manifest;
+            }
+        }
+    }
+    $directRaw = httpGetUrlPhp($rawUrl . '?t=' . time(), $timeoutSec, false);
+    if ($directRaw) {
+        $manifest = json_decode($directRaw, true);
+        if (is_array($manifest) && !empty($manifest['buildId']) && !empty($manifest['files'])) {
+            return $manifest;
+        }
+    }
+    return null;
+}
+
+function runOtaSyncIfAvailable($rootCrmDir, $otaVersionFile, $otaStateFile, $ghApiUrl, $rawUrl, $forceNow = false) {
+    $now = time();
+    $curBuild = getCurrentBuildId($otaVersionFile);
+
+    if (!$forceNow && file_exists($otaStateFile)) {
+        $st = json_decode((string)@file_get_contents($otaStateFile), true);
+        if (is_array($st) && isset($st['checkedEpoch']) && ($now - (int)$st['checkedEpoch']) < 45) {
+            return ['ok' => true, 'throttled' => true, 'updated' => false, 'buildId' => $curBuild];
+        }
+    }
+
+    @file_put_contents($otaStateFile, json_encode(['checkedEpoch' => $now, 'checkedAt' => gmdate('c')]));
+
+    $manifest = fetchRemoteOtaManifest($ghApiUrl, $rawUrl, $forceNow ? 10 : 4);
+    if (!$manifest) {
+        return ['ok' => false, 'updated' => false, 'buildId' => $curBuild, 'error' => 'Không kết nối được kho cập nhật GitHub.'];
+    }
+
+    $remoteBuild = (string)$manifest['buildId'];
+    if (!$forceNow && $remoteBuild === $curBuild) {
+        return ['ok' => true, 'updated' => false, 'buildId' => $curBuild];
+    }
+
+    $filesMap = is_array($manifest['files']) ? $manifest['files'] : [];
+    $rawBase  = isset($manifest['repoRawBase'])
+        ? rtrim((string)$manifest['repoRawBase'], '/')
+        : 'https://raw.githubusercontent.com/davidtranvgc-glitch/nail-fulfillment-crm/main/hostinger-crm';
+    $apiBase  = 'https://api.github.com/repos/davidtranvgc-glitch/nail-fulfillment-crm/contents/hostinger-crm';
+
+    $updatedFiles = [];
+    foreach ($filesMap as $relPath => $expectedSha) {
+        $cleanRel = ltrim(str_replace('\\', '/', (string)$relPath), '/');
+        if ($cleanRel === '' || strpos($cleanRel, '..') !== false) continue;
+        // TUYỆT ĐỐI KHÔNG BAO GIỜ ĐỤNG VÀO THƯ MỤC DỮ LIỆU KHÁCH HÀNG /crm/data/
+        if (strpos($cleanRel, 'data/') === 0 || $cleanRel === 'data') continue;
+
+        $expectedSha = strtolower(trim((string)$expectedSha));
+        if (strlen($expectedSha) !== 64) continue;
+
+        $localDest = $rootCrmDir . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $cleanRel);
+        if (file_exists($localDest)) {
+            $curSha = strtolower((string)@hash_file('sha256', $localDest));
+            if ($curSha === $expectedSha) continue;
+        }
+
+        // Tải file mới và kiểm tra khớp SHA-256 tuyệt đối trước khi ghi
+        $downloaded = null;
+        $candidateRaw = httpGetUrlPhp($rawBase . '/' . $cleanRel . '?v=' . urlencode($remoteBuild) . '&t=' . $now, 12, false);
+        if ($candidateRaw !== null && strtolower(hash('sha256', $candidateRaw)) === $expectedSha) {
+            $downloaded = $candidateRaw;
+        } else {
+            // Fallback qua GitHub Contents API (Zero CDN cache) nếu Raw CDN chưa kịp làm mới
+            $ghItemRaw = httpGetUrlPhp($apiBase . '/' . $cleanRel . '?t=' . $now, 12, true);
+            if ($ghItemRaw) {
+                $ghItem = json_decode($ghItemRaw, true);
+                if (is_array($ghItem) && !empty($ghItem['content'])) {
+                    $bin = base64_decode(preg_replace('/\s+/', '', (string)$ghItem['content']));
+                    if (is_string($bin) && strtolower(hash('sha256', $bin)) === $expectedSha) {
+                        $downloaded = $bin;
+                    }
+                }
+            }
+        }
+
+        if ($downloaded === null) {
+            // Nếu 1 file chưa khớp SHA-256 trên CDN thì dừng an toàn, sẽ tự hoàn tất ở nhịp sau
+            return [
+                'ok'           => true,
+                'updated'      => count($updatedFiles) > 0,
+                'partial'      => true,
+                'buildId'      => $curBuild,
+                'updatedCount' => count($updatedFiles),
+                'updatedFiles' => $updatedFiles
+            ];
+        }
+
+        $parentDir = dirname($localDest);
+        if (!is_dir($parentDir)) {
+            @mkdir($parentDir, 0755, true);
+        }
+        $tmpFile = $localDest . '.ota_tmp_' . mt_rand(1000, 9999);
+        if (@file_put_contents($tmpFile, $downloaded) !== false) {
+            @rename($tmpFile, $localDest);
+            $updatedFiles[] = $cleanRel;
+        }
+    }
+
+    @file_put_contents($otaVersionFile, json_encode([
+        'buildId'   => $remoteBuild,
+        'updatedAt' => gmdate('c'),
+        'notes'     => $manifest['notes'] ?? ''
+    ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+
+    return [
+        'ok'           => true,
+        'updated'      => ($remoteBuild !== $curBuild || count($updatedFiles) > 0),
+        'buildId'      => $remoteBuild,
+        'updatedCount' => count($updatedFiles),
+        'updatedFiles' => $updatedFiles
+    ];
+}
+
+// ==================== 4. SAO LƯU TỰ ĐỘNG 90 NGÀY (CẢ SALE & VẬN HÀNH) ====================
+function saveDailyBackupPhp($dailyDir, $salesDb, $fulfillDb = null) {
+    $today = date('Y-m-d');
+    $file = $dailyDir . DIRECTORY_SEPARATOR . 'SimpleCRM-Backup-' . $today . '.json';
+    $leadsArr = (isset($salesDb['leads']) && is_array($salesDb['leads'])) ? $salesDb['leads'] : [];
+    $leadsCount = count($leadsArr);
+    $wonCount = 0;
+    $rev = 0;
+    foreach ($leadsArr as $l) {
+        if (is_array($l) && ($l['status'] ?? '') === 'won') {
+            $wonCount++;
+            $rev += (float)($l['dealValue'] ?? 0);
+        }
+    }
+    $clientsArr = ($fulfillDb && isset($fulfillDb['clients']) && is_array($fulfillDb['clients'])) ? $fulfillDb['clients'] : [];
+    $snap = [
+        'date'               => $today,
+        'savedAt'            => gmdate('c'),
+        'revision'           => (int)($salesDb['revision'] ?? 1),
+        'fulfillmentRev'     => (int)($fulfillDb['revision'] ?? 0),
+        'leadsCount'         => $leadsCount,
+        'wonCount'           => $wonCount,
+        'fulfillmentCount'   => count($clientsArr),
+        'totalRevenue'       => $rev,
+        'salesTeam'          => $salesDb['salesTeam'] ?? ['Leon', 'Sully'],
+        'leads'              => empty($leadsArr) ? new stdClass() : $leadsArr,
+        'deletedIds'         => empty($salesDb['deletedIds']) ? new stdClass() : $salesDb['deletedIds'],
+        'fulfillmentClients' => empty($clientsArr) ? new stdClass() : $clientsArr
+    ];
+    @file_put_contents($file, json_encode($snap, JSON_UNESCAPED_UNICODE));
+}
+
+function listDailyBackupsPhp($dailyDir) {
+    $files = glob($dailyDir . DIRECTORY_SEPARATOR . 'SimpleCRM-Backup-*.json') ?: [];
+    rsort($files);
+    $out = [];
+    foreach (array_slice($files, 0, 90) as $fp) {
+        $base = basename($fp, '.json');
+        $dateStr = str_replace('SimpleCRM-Backup-', '', $base);
+        $dec = json_decode((string)@file_get_contents($fp), true) ?: [];
+        $out[] = [
+            'date'             => $dateStr,
+            'filename'         => basename($fp),
+            'sizeBytes'        => (int)@filesize($fp),
+            'updatedAt'        => gmdate('c', (int)@filemtime($fp)),
+            'leadsCount'       => (int)($dec['leadsCount'] ?? 0),
+            'wonCount'         => (int)($dec['wonCount'] ?? 0),
+            'fulfillmentCount' => (int)($dec['fulfillmentCount'] ?? 0),
+            'totalRevenue'     => (float)($dec['totalRevenue'] ?? 0),
+            'revision'         => (int)($dec['revision'] ?? 0)
+        ];
+    }
+    return $out;
+}
+
+// ==================== 5. ĐỒNG BỘ NGƯỢC TỪ VẬN HÀNH (/crm/ops) VỀ SALE (/crm/sale) ====================
+function buildReverseSnapshotFromClientPhp($c) {
+    $stage = (string)($c['stage'] ?? 'onboarding');
+    $stageLabels = [
+        'onboarding' => '1. Chờ kích hoạt',
+        'setup'      => '2. Đang cài đặt',
+        'active'     => '3. Đang vận hành',
+        'paused'     => 'Tạm dừng / Ngừng DV'
+    ];
+    $tasks = (isset($c['tasks']) && is_array($c['tasks'])) ? $c['tasks'] : [];
+    $totalTasks = count($tasks);
+    $completedTasks = 0;
+    foreach ($tasks as $t) {
+        if (!empty($t['done'])) $completedTasks++;
+    }
+    $progressPct = $totalTasks > 0 ? (int)round(($completedTasks / $totalTasks) * 100) : 0;
+
+    $nowMs = round(microtime(true) * 1000);
+    $lastUpdTs = !empty($c['lastUpdatedAt']) ? strtotime((string)$c['lastUpdatedAt']) : false;
+    $daysSinceUpdate = $lastUpdTs ? max(0, (int)floor((time() - $lastUpdTs) / 86400)) : 0;
+    $isStagnantOrange = ($stage === 'onboarding' || $stage === 'setup') && ($daysSinceUpdate > 3);
+
+    $daysUntilExpiry = null;
+    if (!empty($c['expiresAt'])) {
+        $expTs = strtotime((string)$c['expiresAt']);
+        if ($expTs !== false) {
+            $daysUntilExpiry = (int)ceil(($expTs - time()) / 86400);
+        }
+    }
+    $isExpiringRed = ($stage === 'active') && ($daysUntilExpiry !== null) && ($daysUntilExpiry <= 14);
+
+    $vault = (isset($c['vault']) && is_array($c['vault'])) ? $c['vault'] : [];
+    $metrics = (isset($c['metrics']) && is_array($c['metrics'])) ? $c['metrics'] : [];
+    $hasHw = !empty($c['hasHardware']);
+
+    return [
+        'fulfillmentId'    => (string)($c['id'] ?? ''),
+        'external_lead_id' => (string)($c['external_lead_id'] ?? ''),
+        'normalizedPhone'  => normalizePhone10Php($c['normalizedPhone'] ?? ($c['phone'] ?? '')),
+        'salonName'        => (string)($c['salonName'] ?? ''),
+        'ownerName'        => (string)($c['ownerName'] ?? ''),
+        'email'            => (string)($c['email'] ?? ''),
+        'dealPackage'      => (string)($c['packageName'] ?? ''),
+        'dealValue'        => (float)($c['dealValue'] ?? 0),
+        'billingCycle'     => (string)($c['billingCycle'] ?? ''),
+        'paymentStatus'    => (string)($c['paymentStatus'] ?? 'Chờ thanh toán'),
+        'trackType'        => (string)($c['trackType'] ?? 'full_track'),
+        'stage'            => $stage,
+        'stageLabel'       => $stageLabels[$stage] ?? $stage,
+        'completedTasks'   => $completedTasks,
+        'totalTasks'       => $totalTasks,
+        'progressPct'      => $progressPct,
+        'currentRating'    => (float)($metrics['currentRating'] ?? 0),
+        'currentReviews'   => (int)($metrics['currentReviews'] ?? 0),
+        'shippingStatus'   => $hasHw ? (string)($vault['shippingStatus'] ?? 'Đang chuẩn bị') : '',
+        'trackingNumber'   => (string)($vault['trackingNumber'] ?? ''),
+        'daysUntilExpiry'  => $daysUntilExpiry,
+        'isStagnantOrange' => $isStagnantOrange,
+        'isExpiringRed'    => $isExpiringRed,
+        'updatedAt'        => (string)($c['lastUpdatedAt'] ?? gmdate('c'))
+    ];
+}
+
+function applyReverseSnapshotsToSalesDb($dbFile, $snapshots) {
+    if (empty($snapshots)) return;
+    mutateJsonLocked($dbFile, defaultSalesDb(), function (&$salesDb) use ($snapshots) {
+        $changed = false;
+        $nowIso = gmdate('c');
+        foreach ($snapshots as $snap) {
+            if (!is_array($snap)) continue;
+            $extId = trim((string)($snap['external_lead_id'] ?? ''));
+            $normP = normalizePhone10Php($snap['normalizedPhone'] ?? '');
+            $targetKey = null;
+
+            if ($extId !== '' && isset($salesDb['leads'][$extId])) {
+                $targetKey = $extId;
+            } elseif ($normP !== '' && strlen($normP) === 10) {
+                foreach ($salesDb['leads'] as $lid => $leadItem) {
+                    if (is_array($leadItem) && normalizePhone10Php($leadItem['phone'] ?? '') === $normP) {
+                        $targetKey = $lid;
+                        break;
+                    }
+                }
+            }
+
+            if ($targetKey !== null && isset($salesDb['leads'][$targetKey])) {
+                $lead = $salesDb['leads'][$targetKey];
+                $lead['fulfillment'] = $snap;
+                if (!empty($snap['salonName'])) $lead['salonName'] = $snap['salonName'];
+                if (!empty($snap['ownerName'])) $lead['ownerName'] = $snap['ownerName'];
+                if (!empty($snap['email'])) $lead['email'] = $snap['email'];
+                if (!empty($snap['dealPackage'])) $lead['dealPackage'] = $snap['dealPackage'];
+                if (!empty($snap['dealValue']) && (float)$snap['dealValue'] > 0) {
+                    $lead['dealValue'] = (float)$snap['dealValue'];
+                }
+                if (!empty($snap['paymentStatus'])) {
+                    $lead['paymentStatus'] = $snap['paymentStatus'];
+                }
+                $lead['updatedAt'] = $nowIso;
+                $salesDb['leads'][$targetKey] = $lead;
+                $changed = true;
+            }
+        }
+        if ($changed) {
+            $salesDb['revision'] = (int)($salesDb['revision'] ?? 1) + 1;
+            $salesDb['updatedAt'] = $nowIso;
+        }
+        return $changed;
+    });
+}
+
+// ==================== 6. SMTP & IMAP HOSTINGER ====================
+function readSmtpConfig($file) {
+    $cfg = [
+        'host'      => 'smtp.hostinger.com',
+        'port'      => 465,
+        'user'      => 'info@simplemarketingus.com',
+        'pass'      => '',
+        'fromName'  => 'Simple Marketing US',
+        'fromEmail' => 'info@simplemarketingus.com'
+    ];
+    if (file_exists($file)) {
+        $dec = json_decode((string)@file_get_contents($file), true);
+        if (is_array($dec)) {
+            foreach (['host', 'port', 'user', 'pass', 'fromName', 'fromEmail'] as $k) {
+                if (!empty($dec[$k])) $cfg[$k] = $dec[$k];
+            }
+        }
+    }
+    return $cfg;
+}
+
+function smtpReadResp($fp) {
+    $text = '';
+    $code = 0;
+    while (!feof($fp)) {
+        $line = fgets($fp, 1024);
+        if ($line === false) break;
+        $text .= trim($line) . ' ';
+        if (preg_match('/^(\d{3})\s/', $line, $m)) {
+            $code = (int)$m[1];
+            break;
+        }
+    }
+    return ['code' => $code, 'text' => trim($text)];
+}
+
+function sendHostingerSmtpPhp($payload, $smtpFile) {
+    $cfg = readSmtpConfig($smtpFile);
+    if (!empty($payload['smtpPass'])) $cfg['pass'] = (string)$payload['smtpPass'];
+    if (!empty($payload['smtpUser'])) {
+        $cfg['user'] = trim((string)$payload['smtpUser']);
+        $cfg['fromEmail'] = $cfg['user'];
+    }
+    if (empty($cfg['pass'])) {
+        return ['ok' => false, 'error' => 'Chưa cấu hình mật khẩu SMTP Hostinger trên Hosting.'];
+    }
+
+    $toRaw = isset($payload['to']) ? (string)$payload['to'] : '';
+    $ccRaw = isset($payload['cc']) ? (string)$payload['cc'] : '';
+    $bccRaw = isset($payload['bcc']) ? (string)$payload['bcc'] : '';
+    $subject = isset($payload['subject']) ? (string)$payload['subject'] : 'Invoice from Simple Marketing US';
+    $htmlBody = isset($payload['htmlBody']) ? (string)$payload['htmlBody'] : '';
+    $textBody = isset($payload['textBody']) ? (string)$payload['textBody'] : '';
+
+    $filterEmails = function ($str) {
+        $out = [];
+        foreach (preg_split('/[,;]+/', $str) as $part) {
+            $e = trim($part);
+            if ($e !== '' && filter_var($e, FILTER_VALIDATE_EMAIL)) $out[] = $e;
+        }
+        return $out;
+    };
+    $toList = $filterEmails($toRaw);
+    $ccList = $filterEmails($ccRaw);
+    $bccList = $filterEmails($bccRaw);
+    if (empty($toList)) {
+        return ['ok' => false, 'error' => 'Địa chỉ Email người nhận không hợp lệ.'];
+    }
+
+    $inlineParts = [];
+    $idx = 0;
+    $htmlProcessed = preg_replace_callback('/src\s*=\s*"data:(image\/[a-zA-Z0-9.+-]+);base64,([^"]+)"/', function ($m) use (&$inlineParts, &$idx) {
+        $idx++;
+        $mimeType = $m[1];
+        $b64 = preg_replace('/\s+/', '', $m[2]);
+        $ext = (stripos($mimeType, 'jp') !== false) ? 'jpg' : 'png';
+        $cid = 'qr_inline_' . $idx . '_' . substr(md5(uniqid('', true)), 0, 8) . '@simplemarketingus.com';
+        $inlineParts[] = ['cid' => $cid, 'mimeType' => $mimeType, 'filename' => "payment-qr-$idx.$ext", 'base64' => $b64];
+        return 'src="cid:' . $cid . '"';
+    }, $htmlBody);
+
+    if (trim($textBody) === '') {
+        $textBody = strip_tags(preg_replace('/<br\s*\/?>|<\/p>|<\/div>/i', "\r\n", $htmlProcessed));
+    }
+
+    $uid = md5(uniqid((string)mt_rand(), true));
+    $bndMixed = "=_SM_Mixed_$uid";
+    $bndRel = "=_SM_Related_$uid";
+    $bndAlt = "=_SM_Alt_$uid";
+
+    $encHeader = function ($s, $quoteAscii = false) {
+        $clean = trim(preg_replace('/[\r\n]+/', ' ', (string)$s));
+        if ($clean === '') return '';
+        if (preg_match('/^[\x20-\x7E]+$/', $clean)) {
+            if ($quoteAscii) return '"' . addcslashes($clean, '\\"') . '"';
+            return $clean;
+        }
+        if (function_exists('mb_encode_mimeheader')) {
+            return mb_encode_mimeheader($clean, 'UTF-8', 'B', "\r\n ");
+        }
+        return '=?UTF-8?B?' . base64_encode($clean) . '?=';
+    };
+    $mime = "From: " . $encHeader($cfg['fromName'], true) . " <" . $cfg['fromEmail'] . ">\r\n";
+    $mime .= "To: " . implode(', ', $toList) . "\r\n";
+    if (!empty($ccList)) $mime .= "Cc: " . implode(', ', $ccList) . "\r\n";
+    $mime .= "Reply-To: " . $cfg['fromEmail'] . "\r\n";
+    $mime .= "Subject: " . $encHeader($subject, false) . "\r\n";
+    $mime .= "Date: " . date('r') . "\r\n";
+    $mime .= "Message-ID: <$uid@simplemarketingus.com>\r\n";
+    $mime .= "MIME-Version: 1.0\r\n";
+    $mime .= "Content-Type: multipart/mixed; boundary=\"$bndMixed\"\r\n\r\n";
+
+    $mime .= "--$bndMixed\r\nContent-Type: multipart/related; boundary=\"$bndRel\"\r\n\r\n";
+    $mime .= "--$bndRel\r\nContent-Type: multipart/alternative; boundary=\"$bndAlt\"\r\n\r\n";
+
+    $mime .= "--$bndAlt\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+    $mime .= rtrim(chunk_split(base64_encode($textBody), 76, "\r\n")) . "\r\n\r\n";
+
+    $wrappedHtml = '<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.55;color:#111827;">' . $htmlProcessed . '</body></html>';
+    $mime .= "--$bndAlt\r\nContent-Type: text/html; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+    $mime .= rtrim(chunk_split(base64_encode($wrappedHtml), 76, "\r\n")) . "\r\n\r\n";
+    $mime .= "--$bndAlt--\r\n";
+
+    foreach ($inlineParts as $inl) {
+        $mime .= "--$bndRel\r\nContent-Type: {$inl['mimeType']}; name=\"{$inl['filename']}\"\r\n";
+        $mime .= "Content-Transfer-Encoding: base64\r\nContent-ID: <{$inl['cid']}>\r\n";
+        $mime .= "Content-Disposition: inline; filename=\"{$inl['filename']}\"\r\n\r\n";
+        $mime .= rtrim(chunk_split($inl['base64'], 76, "\r\n")) . "\r\n\r\n";
+    }
+    $mime .= "--$bndRel--\r\n";
+
+    if (!empty($payload['attachments']) && is_array($payload['attachments'])) {
+        foreach ($payload['attachments'] as $att) {
+            if (empty($att['base64'])) continue;
+            $rawB64 = preg_replace('/^data:[^;]+;base64,/', '', (string)$att['base64']);
+            $rawB64 = preg_replace('/\s+/', '', $rawB64);
+            if ($rawB64 === '') continue;
+            $fn = !empty($att['filename']) ? preg_replace('/["\r\n]/', '', (string)$att['filename']) : 'Invoice.pdf';
+            $ct = !empty($att['contentType']) ? (string)$att['contentType'] : 'application/pdf';
+            $mime .= "--$bndMixed\r\nContent-Type: $ct; name=\"$fn\"\r\nContent-Transfer-Encoding: base64\r\n";
+            $mime .= "Content-Disposition: attachment; filename=\"$fn\"\r\n\r\n";
+            $mime .= rtrim(chunk_split($rawB64, 76, "\r\n")) . "\r\n\r\n";
+        }
+    }
+    $mime .= "--$bndMixed--\r\n";
+
+    $fp = @stream_socket_client('ssl://' . $cfg['host'] . ':' . (int)$cfg['port'], $errno, $errstr, 20);
+    if (!$fp) return ['ok' => false, 'error' => "Không thể kết nối SMTP Hostinger: $errstr ($errno)"];
+    stream_set_timeout($fp, 25);
+    $b = smtpReadResp($fp);
+    if ($b['code'] !== 220) { fclose($fp); return ['ok' => false, 'error' => 'SMTP Banner lỗi: ' . $b['text']]; }
+
+    fwrite($fp, "EHLO simplemarketingus.com\r\n");
+    smtpReadResp($fp);
+    fwrite($fp, "AUTH LOGIN\r\n");
+    smtpReadResp($fp);
+    fwrite($fp, base64_encode($cfg['user']) . "\r\n");
+    smtpReadResp($fp);
+    fwrite($fp, base64_encode($cfg['pass']) . "\r\n");
+    $auth = smtpReadResp($fp);
+    if ($auth['code'] !== 235) { fclose($fp); return ['ok' => false, 'error' => 'Xác thực Hostinger thất bại: ' . $auth['text']]; }
+
+    fwrite($fp, "MAIL FROM:<{$cfg['fromEmail']}>\r\n");
+    $mf = smtpReadResp($fp);
+    if ($mf['code'] !== 250) { fclose($fp); return ['ok' => false, 'error' => 'MAIL FROM lỗi: ' . $mf['text']]; }
+
+    foreach (array_merge($toList, $ccList, $bccList) as $rcpt) {
+        fwrite($fp, "RCPT TO:<$rcpt>\r\n");
+        $rc = smtpReadResp($fp);
+        if ($rc['code'] !== 250 && $rc['code'] !== 251) {
+            fclose($fp);
+            return ['ok' => false, 'error' => "Người nhận $rcpt bị từ chối: " . $rc['text']];
+        }
+    }
+
+    fwrite($fp, "DATA\r\n");
+    $dt = smtpReadResp($fp);
+    if ($dt['code'] !== 354) { fclose($fp); return ['ok' => false, 'error' => 'SMTP DATA lỗi: ' . $dt['text']]; }
+
+    $dotStuffed = preg_replace('/^\./m', '..', $mime);
+    fwrite($fp, $dotStuffed . "\r\n.\r\n");
+    $q = smtpReadResp($fp);
+    fwrite($fp, "QUIT\r\n");
+    fclose($fp);
+
+    if ($q['code'] !== 250) return ['ok' => false, 'error' => 'Gửi thư thất bại: ' . $q['text']];
+
+    $savedToSent = false;
+    $imapFp = @stream_socket_client('ssl://imap.hostinger.com:993', $ie, $is, 10);
+    if ($imapFp) {
+        stream_set_timeout($imapFp, 10);
+        @fgets($imapFp, 1024);
+        $qU = '"' . addcslashes($cfg['user'], '\\"') . '"';
+        $qP = '"' . addcslashes($cfg['pass'], '\\"') . '"';
+        fwrite($imapFp, "S1 LOGIN $qU $qP\r\n");
+        $logged = false;
+        while (!feof($imapFp)) {
+            $ln = fgets($imapFp, 1024);
+            if ($ln === false || preg_match('/^S1 (NO|BAD)/', $ln)) break;
+            if (preg_match('/^S1 OK/', $ln)) { $logged = true; break; }
+        }
+        if ($logged) {
+            $len = strlen($mime);
+            fwrite($imapFp, "S2 APPEND \"INBOX.Sent\" (\\Seen) {{$len}}\r\n");
+            $cont = fgets($imapFp, 1024);
+            if ($cont !== false && strpos($cont, '+') === 0) {
+                fwrite($imapFp, $mime . "\r\n");
+                while (!feof($imapFp)) {
+                    $ln2 = fgets($imapFp, 1024);
+                    if ($ln2 === false || preg_match('/^S2 (NO|BAD)/', $ln2)) break;
+                    if (preg_match('/^S2 OK/', $ln2)) { $savedToSent = true; break; }
+                }
+            }
+        }
+        @fwrite($imapFp, "S3 LOGOUT\r\n");
+        @fclose($imapFp);
+    }
+
+    return ['ok' => true, 'fromEmail' => $cfg['fromEmail'], 'recipients' => $toList, 'queuedInfo' => $q['text'], 'savedToSent' => $savedToSent];
+}
+
+// ==================== 7. ĐỊNH TUYẾN CÁC ACTION API ====================
+
+if ($action === 'ping') {
+    $otaRes = runOtaSyncIfAvailable($rootCrmDir, $otaVersionFile, $otaStateFile, $OTA_MANIFEST_GH_API, $OTA_MANIFEST_RAW, false);
+    $sDb = readSharedDb($dbFile);
+    $fDb = readFulfillDb($fulfillDbFile);
+    $curBuild = getCurrentBuildId($otaVersionFile);
+
+    $wonCount = 0;
+    foreach ($sDb['leads'] as $ld) {
+        if (is_array($ld) && ($ld['status'] ?? '') === 'won' && empty($ld['isDemo'])) $wonCount++;
+    }
+
+    echo json_encode([
+        'ok'                  => true,
+        'app'                 => 'SimpleCRMSuite',
+        'mode'                => 'server_php',
+        'hasFulfillmentSync'  => true,
+        'revision'            => (int)$sDb['revision'],
+        'fulfillmentRevision' => (int)$fDb['revision'],
+        'leadsCount'          => count($sDb['leads']),
+        'wonCount'            => $wonCount,
+        'fulfillmentCount'    => count($fDb['clients']),
+        'buildId'             => $curBuild,
+        'otaUpdatedTo'        => (!empty($otaRes['updated']) && !empty($otaRes['buildId'])) ? $otaRes['buildId'] : null,
+        'publicUrl'           => $publicUrl
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'ota_status') {
+    $curBuild = getCurrentBuildId($otaVersionFile);
+    $manifest = fetchRemoteOtaManifest($OTA_MANIFEST_GH_API, $OTA_MANIFEST_RAW, 6);
+    $remoteBuild = $manifest ? (string)$manifest['buildId'] : $curBuild;
+    echo json_encode([
+        'ok'          => true,
+        'buildId'     => $curBuild,
+        'remoteBuild' => $remoteBuild,
+        'hasUpdate'   => ($manifest && $remoteBuild !== $curBuild),
+        'notes'       => $manifest['notes'] ?? ''
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'ota_update') {
+    $res = runOtaSyncIfAvailable($rootCrmDir, $otaVersionFile, $otaStateFile, $OTA_MANIFEST_GH_API, $OTA_MANIFEST_RAW, true);
+    echo json_encode($res, JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+// --- ĐỒNG BỘ CRM VẬN HÀNH (/crm/ops <-> /crm/data/fulfillment-online-db.json & shared-online-db.json) ---
+if ($action === 'fulfillment_sync') {
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $payload = json_decode((string)file_get_contents('php://input'), true);
+        if (!is_array($payload)) $payload = [];
+        $pAct = isset($payload['action']) ? (string)$payload['action'] : 'push';
+        $nowIso = gmdate('c');
+        $reverseSnapshots = [];
+
+        $fState = mutateJsonLocked($fulfillDbFile, defaultFulfillDb(), function (&$fDb) use ($payload, $pAct, $nowIso, &$reverseSnapshots) {
+            $changed = false;
+            if ($pAct === 'clear_all') {
+                foreach (array_keys($fDb['clients']) as $cid) {
+                    $fDb['deletedIds'][(string)$cid] = $nowIso;
+                }
+                $fDb['clients'] = [];
+                $fDb['revision'] = (int)($fDb['revision'] ?? 1) + 1;
+                $fDb['updatedAt'] = $nowIso;
+                return true;
+            }
+
+            if (!empty($payload['deletedIds']) && is_array($payload['deletedIds'])) {
+                foreach ($payload['deletedIds'] as $delId) {
+                    $idStr = trim((string)$delId);
+                    if ($idStr !== '') {
+                        $fDb['deletedIds'][$idStr] = $nowIso;
+                        unset($fDb['clients'][$idStr]);
+                        $changed = true;
+                    }
+                }
+            }
+
+            if (!empty($payload['upserts']) && is_array($payload['upserts'])) {
+                foreach ($payload['upserts'] as $client) {
+                    if (!is_array($client) || empty($client['id'])) continue;
+                    $cid = (string)$client['id'];
+                    unset($fDb['deletedIds'][$cid]);
+
+                    if (isset($fDb['clients'][$cid]) && is_array($fDb['clients'][$cid])) {
+                        $existing = $fDb['clients'][$cid];
+                        $eTime = (string)($existing['lastUpdatedAt'] ?? '');
+                        $nTime = (string)($client['lastUpdatedAt'] ?? '');
+                        $newer = ($nTime >= $eTime) ? $client : $existing;
+                        $older = ($nTime >= $eTime) ? $existing : $client;
+
+                        // Gộp toàn bộ lịch sử nhật ký (logs) không mất dòng nào
+                        $logMap = [];
+                        foreach ([$newer['logs'] ?? [], $older['logs'] ?? []] as $lgArr) {
+                            if (is_array($lgArr)) {
+                                foreach ($lgArr as $lg) {
+                                    if (is_array($lg) && !empty($lg['id']) && !isset($logMap[$lg['id']])) {
+                                        $logMap[$lg['id']] = $lg;
+                                    }
+                                }
+                            }
+                        }
+                        $mergedLogs = array_values($logMap);
+                        usort($mergedLogs, function ($a, $b) {
+                            return strcmp((string)($b['at'] ?? ''), (string)($a['at'] ?? ''));
+                        });
+                        $mergedClient = array_merge($older, $newer);
+                        $mergedClient['logs'] = $mergedLogs;
+                        $fDb['clients'][$cid] = $mergedClient;
+                        $reverseSnapshots[] = buildReverseSnapshotFromClientPhp($mergedClient);
+                    } else {
+                        $fDb['clients'][$cid] = $client;
+                        $reverseSnapshots[] = buildReverseSnapshotFromClientPhp($client);
+                    }
+                    $changed = true;
+                }
+            }
+
+            if ($changed) {
+                $fDb['revision'] = (int)($fDb['revision'] ?? 1) + 1;
+                $fDb['updatedAt'] = $nowIso;
+            }
+            return $changed;
+        });
+
+        // Đồng bộ ngược tiến độ Vận hành / Thanh toán / Upsell sang bảng CRM Sale ngay trên Server!
+        if (!empty($reverseSnapshots)) {
+            applyReverseSnapshotsToSalesDb($dbFile, $reverseSnapshots);
+            $sDbNow = readSharedDb($dbFile);
+            saveDailyBackupPhp($dailyBackupDir, $sDbNow, $fState);
+        }
+
+        echo json_encode([
+            'ok'       => true,
+            'revision' => (int)($fState['revision'] ?? 1)
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    // GET fulfillment_sync
+    $since      = isset($_GET['since']) ? (int)$_GET['since'] : 0;
+    $salesSince = isset($_GET['salesSince']) ? (int)$_GET['salesSince'] : 0;
+
+    $fDb = readFulfillDb($fulfillDbFile);
+    $sDb = readSharedDb($dbFile);
+
+    $fRev = (int)$fDb['revision'];
+    $sRev = (int)$sDb['revision'];
+
+    if ($since > 0 && $since >= $fRev && $salesSince >= $sRev) {
+        echo json_encode([
+            'ok'            => true,
+            'upToDate'      => true,
+            'revision'      => $fRev,
+            'salesRevision' => $sRev
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    $wonLeads = [];
+    foreach ($sDb['leads'] as $lid => $lead) {
+        if (!is_array($lead)) continue;
+        if (!empty($lead['isDemo'])) continue;
+        if (($lead['status'] ?? '') === 'won') {
+            if (empty($lead['id'])) $lead['id'] = (string)$lid;
+            $wonLeads[] = $lead;
+        }
+    }
+
+    echo json_encode([
+        'ok'            => true,
+        'upToDate'      => false,
+        'revision'      => $fRev,
+        'salesRevision' => $sRev,
+        'updatedAt'     => $fDb['updatedAt'] ?? gmdate('c'),
+        'clients'       => empty($fDb['clients']) ? new stdClass() : $fDb['clients'],
+        'deletedIds'    => empty($fDb['deletedIds']) ? new stdClass() : $fDb['deletedIds'],
+        'wonLeads'      => $wonLeads
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'fulfillment_intake' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $in = json_decode((string)file_get_contents('php://input'), true);
+    if (is_array($in)) {
+        $extId = trim((string)($in['external_lead_id'] ?? ($in['id'] ?? '')));
+        $normP = normalizePhone10Php($in['phone'] ?? '');
+        mutateJsonLocked($dbFile, defaultSalesDb(), function (&$sDb) use ($in, $extId, $normP) {
+            $nowIso = gmdate('c');
+            $targetKey = null;
+            if ($extId !== '' && isset($sDb['leads'][$extId])) {
+                $targetKey = $extId;
+            } elseif ($normP !== '' && strlen($normP) === 10) {
+                foreach ($sDb['leads'] as $lid => $l) {
+                    if (is_array($l) && normalizePhone10Php($l['phone'] ?? '') === $normP) {
+                        $targetKey = $lid;
+                        break;
+                    }
+                }
+            }
+            if ($targetKey !== null) {
+                $lead = $sDb['leads'][$targetKey];
+                $lead['status'] = 'won';
+                if (!empty($in['paymentStatus'])) $lead['paymentStatus'] = (string)$in['paymentStatus'];
+                if (!empty($in['googleMapsUrl'])) $lead['googleMapsUrl'] = (string)$in['googleMapsUrl'];
+                if (!empty($in['salesHandoverNotes'])) $lead['handoverNote'] = (string)$in['salesHandoverNotes'];
+                if (!empty($in['packageName'])) $lead['dealPackage'] = (string)$in['packageName'];
+                if (isset($in['dealValue']) && (float)$in['dealValue'] > 0) $lead['dealValue'] = (float)$in['dealValue'];
+                $lead['updatedAt'] = $nowIso;
+                $sDb['leads'][$targetKey] = $lead;
+                $sDb['revision'] = (int)($sDb['revision'] ?? 1) + 1;
+                $sDb['updatedAt'] = $nowIso;
+                return true;
+            }
+            return false;
+        });
+    }
+    echo json_encode(['ok' => true], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'fulfillment_reverse' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $snap = json_decode((string)file_get_contents('php://input'), true);
+    if (is_array($snap)) {
+        applyReverseSnapshotsToSalesDb($dbFile, [$snap]);
+    }
+    echo json_encode(['ok' => true], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'media') {
+    $defMedia = [
+        'folders' => [
+            ['id' => 'fld_posters', 'name' => 'Poster Khuyến Mãi', 'icon' => '🎨', 'createdAt' => '2026-01-01T00:00:00.000Z'],
+            ['id' => 'fld_products', 'name' => 'Ảnh Sản Phẩm & POS', 'icon' => '💅', 'createdAt' => '2026-01-01T00:01:00.000Z'],
+            ['id' => 'fld_reviews', 'name' => 'Review & Feedback', 'icon' => '⭐', 'createdAt' => '2026-01-01T00:02:00.000Z'],
+            ['id' => 'fld_designs', 'name' => 'Mẫu Website / Design', 'icon' => '📱', 'createdAt' => '2026-01-01T00:03:00.000Z']
+        ],
+        'items' => []
+    ];
+    $mState = $defMedia;
+    if (file_exists($mediaFile)) {
+        $dec = json_decode((string)@file_get_contents($mediaFile), true);
+        if (is_array($dec)) {
+            $mState['folders'] = isset($dec['folders']) && is_array($dec['folders']) ? $dec['folders'] : $defMedia['folders'];
+            $mState['items'] = isset($dec['items']) && is_array($dec['items']) ? $dec['items'] : [];
+        }
+    }
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $p = json_decode((string)file_get_contents('php://input'), true);
+        if (is_array($p)) {
+            $op = isset($p['op']) ? $p['op'] : '';
+            if ($op === 'save_folder' && !empty($p['folder']['id'])) {
+                $found = false;
+                foreach ($mState['folders'] as $k => $f) {
+                    if ($f['id'] === $p['folder']['id']) { $mState['folders'][$k] = $p['folder']; $found = true; break; }
+                }
+                if (!$found) $mState['folders'][] = $p['folder'];
+            } elseif ($op === 'delete_folder' && !empty($p['folderId'])) {
+                $delId = $p['folderId'];
+                $fbId = isset($p['fallbackFolderId']) ? $p['fallbackFolderId'] : '';
+                $mState['folders'] = array_values(array_filter($mState['folders'], function ($f) use ($delId) { return $f['id'] !== $delId; }));
+                foreach ($mState['items'] as $k => $it) {
+                    if (isset($it['folderId']) && $it['folderId'] === $delId) $mState['items'][$k]['folderId'] = $fbId;
+                }
+            } elseif ($op === 'save_item' && !empty($p['item']['id'])) {
+                $found = false;
+                foreach ($mState['items'] as $k => $it) {
+                    if ($it['id'] === $p['item']['id']) { $mState['items'][$k] = $p['item']; $found = true; break; }
+                }
+                if (!$found) array_unshift($mState['items'], $p['item']);
+            } elseif ($op === 'delete_item' && !empty($p['itemId'])) {
+                $delId = $p['itemId'];
+                $mState['items'] = array_values(array_filter($mState['items'], function ($it) use ($delId) { return $it['id'] !== $delId; }));
+            }
+            @file_put_contents($mediaFile, json_encode($mState, JSON_UNESCAPED_UNICODE));
+        }
+        echo json_encode(['ok' => true], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    echo json_encode(['ok' => true, 'folders' => $mState['folders'], 'items' => $mState['items']], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'mail_inbox') {
+    $mCfg = readSmtpConfig($smtpFile);
+    if (empty($mCfg['pass'])) {
+        echo json_encode(['ok' => false, 'error' => 'Chưa cấu hình mật khẩu Email công ty.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $fld = (isset($_GET['folder']) && ($_GET['folder'] === 'Sent' || $_GET['folder'] === 'INBOX.Sent')) ? 'INBOX.Sent' : 'INBOX';
+    $fp = @stream_socket_client('ssl://imap.hostinger.com:993', $errno, $errstr, 12);
+    if (!$fp) {
+        echo json_encode(['ok' => false, 'error' => "Lỗi kết nối IMAP: $errstr"], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    stream_set_timeout($fp, 12);
+    @fgets($fp, 1024);
+    $qU = '"' . addcslashes($mCfg['user'], '\\"') . '"';
+    $qP = '"' . addcslashes($mCfg['pass'], '\\"') . '"';
+    fwrite($fp, "M1 LOGIN $qU $qP\r\n");
+    $ok = false;
+    while (!feof($fp)) {
+        $ln = fgets($fp, 1024);
+        if ($ln === false || preg_match('/^M1 (NO|BAD)/', $ln)) break;
+        if (preg_match('/^M1 OK/', $ln)) { $ok = true; break; }
+    }
+    if (!$ok) {
+        fclose($fp);
+        echo json_encode(['ok' => false, 'error' => 'Không đăng nhập được IMAP Hostinger.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    fwrite($fp, "M2 EXAMINE \"$fld\"\r\n");
+    $exists = 0;
+    while (!feof($fp)) {
+        $ln = fgets($fp, 1024);
+        if ($ln === false) break;
+        if (preg_match('/^\*\s+(\d+)\s+EXISTS/', $ln, $m)) $exists = (int)$m[1];
+        if (preg_match('/^M2 /', $ln)) break;
+    }
+    $emails = [];
+    if ($exists > 0) {
+        $start = max(1, $exists - 14);
+        fwrite($fp, "M3 FETCH $start:$exists (FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])\r\n");
+        $rawMsgs = [];
+        $cur = null;
+        while (!feof($fp)) {
+            $ln = fgets($fp, 2048);
+            if ($ln === false || preg_match('/^M3 /', $ln)) {
+                if ($cur) $rawMsgs[] = $cur;
+                break;
+            }
+            if (preg_match('/^\*\s+(\d+)\s+FETCH\s+\((.*)$/', trim($ln), $m)) {
+                if ($cur) $rawMsgs[] = $cur;
+                $cur = ['seq' => (int)$m[1], 'seen' => (strpos($m[2], '\\Seen') !== false), 'hdr' => ''];
+                continue;
+            }
+            if ($cur && trim($ln) !== ')') {
+                $cur['hdr'] .= $ln;
+            }
+        }
+        foreach (array_reverse($rawMsgs) as $rm) {
+            $unfolded = preg_replace("/\r?\n[ \t]+/", ' ', $rm['hdr']);
+            $f = ''; $t = ''; $s = ''; $d = '';
+            foreach (preg_split("/\r?\n/", $unfolded) as $hl) {
+                if (stripos($hl, 'From:') === 0) $f = function_exists('iconv_mime_decode') ? @iconv_mime_decode(trim(substr($hl, 5)), 0, 'UTF-8') : trim(substr($hl, 5));
+                elseif (stripos($hl, 'To:') === 0) $t = function_exists('iconv_mime_decode') ? @iconv_mime_decode(trim(substr($hl, 3)), 0, 'UTF-8') : trim(substr($hl, 3));
+                elseif (stripos($hl, 'Subject:') === 0) $s = function_exists('iconv_mime_decode') ? @iconv_mime_decode(trim(substr($hl, 8)), 0, 'UTF-8') : trim(substr($hl, 8));
+                elseif (stripos($hl, 'Date:') === 0) $d = trim(substr($hl, 5));
+            }
+            $emails[] = ['seq' => $rm['seq'], 'seen' => $rm['seen'], 'from' => $f, 'to' => $t, 'subject' => $s ?: '(Không tiêu đề)', 'date' => $d];
+        }
+    }
+    @fwrite($fp, "M4 LOGOUT\r\n");
+    @fclose($fp);
+    echo json_encode(['ok' => true, 'folder' => $fld, 'total' => $exists, 'emails' => $emails], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'mail_status') {
+    $mCfg = readSmtpConfig($smtpFile);
+    echo json_encode([
+        'ok'         => true,
+        'configured' => !empty($mCfg['pass']),
+        'host'       => $mCfg['host'],
+        'port'       => (int)$mCfg['port'],
+        'fromEmail'  => $mCfg['fromEmail'],
+        'fromName'   => $mCfg['fromName']
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'save_smtp_config' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $payload = json_decode((string)file_get_contents('php://input'), true);
+    $cur = readSmtpConfig($smtpFile);
+    if (!empty($payload['user'])) { $cur['user'] = trim($payload['user']); $cur['fromEmail'] = $cur['user']; }
+    if (!empty($payload['pass'])) { $cur['pass'] = (string)$payload['pass']; }
+    if (!empty($payload['fromName'])) { $cur['fromName'] = trim($payload['fromName']); }
+    @file_put_contents($smtpFile, json_encode($cur, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+    echo json_encode(['ok' => true, 'fromEmail' => $cur['fromEmail']], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'send_mail' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $payload = json_decode((string)file_get_contents('php://input'), true);
+    if (!is_array($payload)) {
+        echo json_encode(['ok' => false, 'error' => 'Payload không hợp lệ.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    echo json_encode(sendHostingerSmtpPhp($payload, $smtpFile), JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'daily_backups') {
+    $sDb = readSharedDb($dbFile);
+    $fDb = readFulfillDb($fulfillDbFile);
+    if ($_SERVER['REQUEST_METHOD'] === 'GET' && !empty($_GET['download'])) {
+        $dlDate = preg_replace('/[^0-9\-]/', '', (string)$_GET['download']);
+        $dlFile = $dailyBackupDir . DIRECTORY_SEPARATOR . 'SimpleCRM-Backup-' . $dlDate . '.json';
+        if (file_exists($dlFile)) {
+            echo file_get_contents($dlFile);
+            exit;
+        }
+    }
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+        $bAct = (string)($in['action'] ?? 'snapshot_now');
+        if ($bAct === 'restore' && !empty($in['date'])) {
+            $rDate = preg_replace('/[^0-9\-]/', '', (string)$in['date']);
+            $rFile = $dailyBackupDir . DIRECTORY_SEPARATOR . 'SimpleCRM-Backup-' . $rDate . '.json';
+            if (file_exists($rFile)) {
+                $rData = json_decode((string)file_get_contents($rFile), true);
+                if (is_array($rData) && isset($rData['leads'])) {
+                    $sDb = mutateJsonLocked($dbFile, defaultSalesDb(), function (&$state) use ($rData) {
+                        $state['leads'] = is_array($rData['leads']) ? $rData['leads'] : [];
+                        $state['deletedIds'] = is_array($rData['deletedIds'] ?? null) ? $rData['deletedIds'] : [];
+                        if (!empty($rData['salesTeam'])) $state['salesTeam'] = $rData['salesTeam'];
+                        $state['revision'] = (int)($state['revision'] ?? 1) + 1;
+                        $state['updatedAt'] = gmdate('c');
+                        return true;
+                    });
+                }
+                if (is_array($rData) && isset($rData['fulfillmentClients']) && is_array($rData['fulfillmentClients'])) {
+                    $fDb = mutateJsonLocked($fulfillDbFile, defaultFulfillDb(), function (&$fState) use ($rData) {
+                        $fState['clients'] = $rData['fulfillmentClients'];
+                        $fState['revision'] = (int)($fState['revision'] ?? 1) + 1;
+                        $fState['updatedAt'] = gmdate('c');
+                        return true;
+                    });
+                }
+            }
+        }
+    }
+    saveDailyBackupPhp($dailyBackupDir, $sDb, $fDb);
+    echo json_encode(['ok' => true, 'today' => date('Y-m-d'), 'revision' => (int)$sDb['revision'], 'backups' => listDailyBackupsPhp($dailyBackupDir)], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'ai_knowledge') {
+    $docs = [];
+    if (file_exists($aiKbFile)) {
+        $dec = json_decode((string)@file_get_contents($aiKbFile), true);
+        if (is_array($dec)) $docs = $dec;
+    }
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $in = json_decode((string)file_get_contents('php://input'), true);
+        if (is_array($in)) {
+            $kbAct = isset($in['action']) ? (string)$in['action'] : 'upsert';
+            if ($kbAct === 'delete' && !empty($in['id'])) {
+                $delId = (string)$in['id'];
+                $docs = array_values(array_filter($docs, function ($d) use ($delId) { return ($d['id'] ?? '') !== $delId; }));
+            } elseif (!empty($in['doc']) && is_array($in['doc'])) {
+                $newDoc = $in['doc'];
+                $newId = (string)($newDoc['id'] ?? '');
+                $docs = array_values(array_filter($docs, function ($d) use ($newId) { return ($d['id'] ?? '') !== $newId; }));
+                array_unshift($docs, $newDoc);
+            }
+            @file_put_contents($aiKbFile, json_encode($docs, JSON_UNESCAPED_UNICODE));
+        }
+    }
+    echo json_encode(['ok' => true, 'docs' => $docs], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'ai_config') {
+    $cur = ['provider' => 'auto', 'apiKey' => ''];
+    if (file_exists($aiCfgFile)) {
+        $dec = json_decode((string)@file_get_contents($aiCfgFile), true);
+        if (is_array($dec)) $cur = array_merge($cur, $dec);
+    }
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $in = json_decode((string)file_get_contents('php://input'), true);
+        if (is_array($in)) {
+            if (!empty($in['provider'])) $cur['provider'] = (string)$in['provider'];
+            if (!empty($in['apiKey'])) $cur['apiKey'] = trim((string)$in['apiKey']);
+            @file_put_contents($aiCfgFile, json_encode($cur, JSON_UNESCAPED_UNICODE));
+        }
+    }
+    $k = (string)$cur['apiKey'];
+    $masked = strlen($k) > 8 ? (substr($k, 0, 4) . '...' . substr($k, -4)) : ($k !== '' ? '****' : '');
+    echo json_encode(['ok' => true, 'provider' => $cur['provider'], 'hasServerKey' => ($k !== ''), 'maskedKey' => $masked], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'ai_extract' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $cur = ['provider' => 'gemini_ultra', 'apiKey' => ''];
+    if (file_exists($aiCfgFile)) {
+        $dec = json_decode((string)@file_get_contents($aiCfgFile), true);
+        if (is_array($dec)) $cur = array_merge($cur, $dec);
+    }
+    $in = json_decode((string)file_get_contents('php://input'), true);
+    $useKey = !empty($in['apiKey']) ? trim((string)$in['apiKey']) : (string)$cur['apiKey'];
+    $isGemKey = ($useKey !== '') && strpos($useKey, 'sk-') !== 0 && strpos($useKey, 'gsk_') !== 0;
+    if (!$isGemKey || !function_exists('curl_init')) {
+        echo json_encode(['ok' => false, 'noKey' => true], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $mimeT = !empty($in['mimeType']) ? (string)$in['mimeType'] : 'image/jpeg';
+    $b64D = isset($in['base64Data']) ? (string)$in['base64Data'] : '';
+    $prompt = 'Trích xuất đầy đủ, rõ ràng và chính xác toàn bộ nội dung văn bản, kịch bản sale, bảng giá hoặc kiến thức quan trọng trong tài liệu/hình ảnh này. Giữ nguyên ngôn ngữ gốc, đi thẳng vào nội dung chính, không bình luận thừa.';
+    $body = [
+        'contents' => [['role' => 'user', 'parts' => [['text' => $prompt], ['inline_data' => ['mime_type' => $mimeT, 'data' => $b64D]]]]],
+        'generationConfig' => ['temperature' => 0.2, 'maxOutputTokens' => 4096]
+    ];
+    $extText = '';
+    $usedM = '';
+    foreach (['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $mName) {
+        $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mName . ':generateContent?key=' . urlencode($useKey));
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+            CURLOPT_POSTFIELDS     => json_encode($body),
+            CURLOPT_TIMEOUT        => 35
+        ]);
+        $raw = curl_exec($ch);
+        curl_close($ch);
+        $dec = json_decode((string)$raw, true);
+        if (!empty($dec['candidates'][0]['content']['parts'])) {
+            foreach ($dec['candidates'][0]['content']['parts'] as $p) $extText .= ($p['text'] ?? '');
+            if (trim($extText) !== '') { $usedM = $mName; break; }
+        }
+    }
+    echo json_encode(['ok' => (trim($extText) !== ''), 'text' => $extText, 'modelUsed' => $usedM], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'ai_chat' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $cur = ['provider' => 'gemini_ultra', 'apiKey' => ''];
+    if (file_exists($aiCfgFile)) {
+        $dec = json_decode((string)@file_get_contents($aiCfgFile), true);
+        if (is_array($dec)) $cur = array_merge($cur, $dec);
+    }
+    $in = json_decode((string)file_get_contents('php://input'), true);
+    $prov = !empty($in['provider']) ? (string)$in['provider'] : $cur['provider'];
+    $useKey = !empty($in['apiKey']) ? trim((string)$in['apiKey']) : (string)$cur['apiKey'];
+    if ($useKey === '' || $prov === 'builtin' || !function_exists('curl_init')) {
+        echo json_encode(['ok' => false, 'noKey' => true], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $sys = isset($in['systemPrompt']) ? (string)$in['systemPrompt'] : '';
+    $msgs = (isset($in['messages']) && is_array($in['messages'])) ? $in['messages'] : [];
+    $looksGem = strpos($useKey, 'sk-') !== 0 && strpos($useKey, 'gsk_') !== 0;
+    $isGemini = ($prov !== 'openai') && (strpos($prov, 'gemini') === 0 || $looksGem);
+    $reply = '';
+    $usedModel = '';
+    if ($isGemini) {
+        $contents = [];
+        foreach ($msgs as $m) {
+            $txt = trim((string)($m['content'] ?? ''));
+            if ($txt === '') continue;
+            $role = (($m['role'] ?? '') === 'assistant' || ($m['role'] ?? '') === 'model') ? 'model' : 'user';
+            if (empty($contents) && $role === 'model') continue;
+            $lastIdx = count($contents) - 1;
+            if ($lastIdx >= 0 && $contents[$lastIdx]['role'] === $role) {
+                $contents[$lastIdx]['parts'][0]['text'] .= "\n\n" . $txt;
+            } else {
+                $contents[] = ['role' => $role, 'parts' => [['text' => $txt]]];
+            }
+        }
+        if (empty($contents)) $contents[] = ['role' => 'user', 'parts' => [['text' => 'Xin chào']]];
+        foreach (['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $mCandidate) {
+            $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCandidate . ':generateContent?key=' . urlencode($useKey));
+            curl_setopt_array($ch, [
+                CURLOPT_POST           => true,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+                CURLOPT_POSTFIELDS     => json_encode(['systemInstruction' => ['parts' => [['text' => $sys]]], 'contents' => $contents, 'generationConfig' => ['temperature' => 0.7, 'maxOutputTokens' => 4096]]),
+                CURLOPT_TIMEOUT        => 35
+            ]);
+            $raw = curl_exec($ch);
+            curl_close($ch);
+            $dec = json_decode((string)$raw, true);
+            if (!empty($dec['candidates'][0]['content']['parts'])) {
+                foreach ($dec['candidates'][0]['content']['parts'] as $p) {
+                    if (empty($p['thought'])) $reply .= ($p['text'] ?? '');
+                }
+                if (trim($reply) === '') {
+                    foreach ($dec['candidates'][0]['content']['parts'] as $p) $reply .= ($p['text'] ?? '');
+                }
+                if (trim($reply) !== '') { $usedModel = $mCandidate; break; }
+            }
+        }
+    } else {
+        $isGroq = strpos($useKey, 'gsk_') === 0;
+        $url = $isGroq ? 'https://api.groq.com/openai/v1/chat/completions' : 'https://api.openai.com/v1/chat/completions';
+        $model = $isGroq ? 'llama-3.3-70b-versatile' : 'gpt-4o-mini';
+        $oaMsgs = [['role' => 'system', 'content' => $sys]];
+        foreach ($msgs as $m) $oaMsgs[] = ['role' => (string)($m['role'] ?? 'user'), 'content' => (string)($m['content'] ?? '')];
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/json', 'Authorization: Bearer ' . $useKey],
+            CURLOPT_POSTFIELDS     => json_encode(['model' => $model, 'temperature' => 0.7, 'messages' => $oaMsgs]),
+            CURLOPT_TIMEOUT        => 28
+        ]);
+        $raw = curl_exec($ch);
+        curl_close($ch);
+        $dec = json_decode((string)$raw, true);
+        $reply = (string)($dec['choices'][0]['message']['content'] ?? '');
+        $usedModel = $model;
+    }
+    echo json_encode(['ok' => ($reply !== ''), 'reply' => $reply, 'modelUsed' => $usedModel], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+// --- MẶC ĐỊNH: ĐỒNG BỘ CRM SALE COLD CALL (action === 'sync') ---
+if ($_SERVER['REQUEST_METHOD'] === 'GET') {
+    $since = isset($_GET['since']) ? (int)$_GET['since'] : 0;
+    $db = readSharedDb($dbFile);
+    $srvInfo = [
+        'ok'                 => true,
+        'mode'               => 'server_php',
+        'hasFulfillmentSync' => true,
+        'revision'           => (int)$db['revision'],
+        'buildId'            => getCurrentBuildId($otaVersionFile),
+        'publicUrl'          => $publicUrl
+    ];
+    if ($since > 0 && $since >= (int)$db['revision']) {
+        echo json_encode([
+            'ok'         => true,
+            'upToDate'   => true,
+            'revision'   => (int)$db['revision'],
+            'serverInfo' => $srvInfo
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    echo json_encode([
+        'ok'         => true,
+        'upToDate'   => false,
+        'revision'   => (int)$db['revision'],
+        'updatedAt'  => isset($db['updatedAt']) ? $db['updatedAt'] : gmdate('c'),
+        'leads'      => empty($db['leads']) ? new stdClass() : $db['leads'],
+        'deletedIds' => empty($db['deletedIds']) ? new stdClass() : $db['deletedIds'],
+        'salesTeam'  => isset($db['salesTeam']) ? $db['salesTeam'] : ['Leon', 'Sully'],
+        'serverInfo' => $srvInfo
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $payload = json_decode((string)file_get_contents('php://input'), true);
+    $nowIso = gmdate('c');
+
+    $updatedSalesDb = mutateJsonLocked($dbFile, defaultSalesDb(), function (&$db) use ($payload, $nowIso) {
+        if (!is_array($payload)) return false;
+        $act = isset($payload['action']) ? (string)$payload['action'] : 'push';
+
+        if ($act === 'reset') {
+            $db['leads'] = [];
+            $db['deletedIds'] = [];
+            $db['revision'] = (int)($db['revision'] ?? 1) + 1;
+            $db['updatedAt'] = $nowIso;
+            return true;
+        }
+
+        $changed = false;
+        if (!empty($payload['deletedIds']) && is_array($payload['deletedIds'])) {
+            foreach ($payload['deletedIds'] as $delId) {
+                $idStr = trim((string)$delId);
+                if ($idStr !== '') {
+                    $db['deletedIds'][$idStr] = $nowIso;
+                    unset($db['leads'][$idStr]);
+                    $changed = true;
+                }
+            }
+        }
+
+        if (!empty($payload['upserts']) && is_array($payload['upserts'])) {
+            foreach ($payload['upserts'] as $item) {
+                if (!is_array($item) || empty($item['id'])) continue;
+                $idStr = (string)$item['id'];
+                unset($db['deletedIds'][$idStr]);
+
+                // Gộp thông minh với bản ghi hiện có trên Server để không mất lịch sử cuộc gọi & huy hiệu tiến độ Vận Hành
+                if (isset($db['leads'][$idStr]) && is_array($db['leads'][$idStr])) {
+                    $prev = $db['leads'][$idStr];
+                    if (!empty($prev['fulfillment']) && empty($item['fulfillment'])) {
+                        $item['fulfillment'] = $prev['fulfillment'];
+                    } elseif (!empty($prev['fulfillment']) && !empty($item['fulfillment'])) {
+                        $pUpd = (string)($prev['fulfillment']['updatedAt'] ?? '');
+                        $nUpd = (string)($item['fulfillment']['updatedAt'] ?? '');
+                        if ($pUpd > $nUpd) {
+                            $item['fulfillment'] = $prev['fulfillment'];
+                        }
+                    }
+
+                    // Hợp nhất callLogs
+                    $logMap = [];
+                    foreach ([$item['callLogs'] ?? [], $prev['callLogs'] ?? []] as $arr) {
+                        if (is_array($arr)) {
+                            foreach ($arr as $lg) {
+                                if (!is_array($lg)) continue;
+                                $lk = !empty($lg['id']) ? (string)$lg['id'] : (($lg['at'] ?? '') . '_' . ($lg['note'] ?? ''));
+                                if ($lk !== '' && !isset($logMap[$lk])) $logMap[$lk] = $lg;
+                            }
+                        }
+                    }
+                    if (!empty($logMap)) {
+                        $mergedLogs = array_values($logMap);
+                        usort($mergedLogs, function ($a, $b) {
+                            return strcmp((string)($b['at'] ?? ''), (string)($a['at'] ?? ''));
+                        });
+                        $item['callLogs'] = $mergedLogs;
+                        $item['callCount'] = max((int)($item['callCount'] ?? 0), (int)($prev['callCount'] ?? 0), count($mergedLogs));
+                    }
+
+                    // Không để bản ghi "raw" cũ ghi đè trạng thái đã chăm sóc / Closed Won
+                    if (($item['status'] ?? 'raw') === 'raw' && ($prev['status'] ?? 'raw') !== 'raw') {
+                        $explicitRevert = !empty($item['callLogs'][0]) && (($item['callLogs'][0]['stageTo'] ?? '') === 'raw');
+                        if (!$explicitRevert) {
+                            $item['status'] = $prev['status'];
+                        }
+                    }
+                }
+
+                $db['leads'][$idStr] = $item;
+                $changed = true;
+            }
+        }
+
+        if (!empty($payload['salesTeam']) && is_array($payload['salesTeam'])) {
+            $db['salesTeam'] = array_values(array_filter(array_map('trim', $payload['salesTeam'])));
+            $changed = true;
+        }
+
+        if ($changed) {
+            $db['revision'] = (int)($db['revision'] ?? 1) + 1;
+            $db['updatedAt'] = $nowIso;
+        }
+        return $changed;
+    });
+
+    $fDbNow = readFulfillDb($fulfillDbFile);
+    saveDailyBackupPhp($dailyBackupDir, $updatedSalesDb, $fDbNow);
+
+    echo json_encode([
+        'ok'       => true,
+        'revision' => (int)($updatedSalesDb['revision'] ?? 1)
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}

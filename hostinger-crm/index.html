@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <script src="=20261230-023144"></script>
+  <script src="=20261230-023054"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Simple CRM Portal — Hệ Thống Quản Lý Sale & Vận Hành Nội Bộ</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@500;600;700;800&family=Nunito:wght@700;800;900&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: 'Be Vietnam Pro', system-ui, sans-serif;
+      background: radial-gradient(circle at top, #e0f2fe 0%, #f8fafc 52%, #f1f5f9 100%);
+      color: #0f172a;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 28px 18px;
+    }
+    .wrap {
+      width: 100%;
+      max-width: 920px;
+    }
+    .header-card {
+      background: rgba(255,255,255,0.94);
+      border: 1px solid #bae6fd;
+      border-radius: 26px;
+      padding: 26px 30px;
+      box-shadow: 0 18px 44px -16px rgba(2, 132, 199, 0.16);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 22px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+    .brand img {
+      width: 58px;
+      height: 58px;
+      object-fit: contain;
+      border-radius: 16px;
+      background: #f0f9ff;
+      padding: 6px;
+      border: 1px solid #bae6fd;
+    }
+    .brand h1 {
+      margin: 0;
+      font-family: 'Nunito', sans-serif;
+      font-size: 26px;
+      font-weight: 900;
+      color: #0f172a;
+    }
+    .brand p {
+      margin: 4px 0 0;
+      font-size: 14.5px;
+      color: #475569;
+      font-weight: 600;
+    }
+    .status-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 13.5px;
+      font-weight: 800;
+      background: #ecfdf5;
+      color: #047857;
+      border: 1px solid #a7f3d0;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #10b981;
+      box-shadow: 0 0 0 4px rgba(16,185,129,0.2);
+    }
+    .btn-ota {
+      border: 1px solid #7dd3fc;
+      background: #f0f9ff;
+      color: #0369a1;
+      font-weight: 800;
+      font-size: 13.5px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .btn-ota:hover {
+      background: #e0f2fe;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+      gap: 20px;
+    }
+    .app-card {
+      text-decoration: none;
+      color: inherit;
+      background: #ffffff;
+      border: 2px solid #e2e8f0;
+      border-radius: 26px;
+      padding: 28px;
+      box-shadow: 0 12px 32px -12px rgba(15, 23, 42, 0.08);
+      transition: all 0.18s ease;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 18px;
+    }
+    .app-card.sale:hover {
+      border-color: #38bdf8;
+      transform: translateY(-3px);
+      box-shadow: 0 20px 42px -14px rgba(2, 132, 199, 0.22);
+    }
+    .app-card.ops:hover {
+      border-color: #34d399;
+      transform: translateY(-3px);
+      box-shadow: 0 20px 42px -14px rgba(16, 185, 129, 0.22);
+    }
+    .icon-box {
+      width: 56px;
+      height: 56px;
+      border-radius: 18px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 28px;
+      margin-bottom: 10px;
+    }
+    .sale .icon-box {
+      background: #e0f2fe;
+      border: 1px solid #bae6fd;
+    }
+    .ops .icon-box {
+      background: #d1fae5;
+      border: 1px solid #a7f3d0;
+    }
+    .app-card h2 {
+      margin: 0 0 8px;
+      font-family: 'Nunito', sans-serif;
+      font-size: 23px;
+      font-weight: 900;
+    }
+    .app-card p {
+      margin: 0;
+      font-size: 15px;
+      line-height: 1.55;
+      color: #475569;
+    }
+    .cta {
+      display: inline-flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 18px;
+      border-radius: 16px;
+      font-weight: 800;
+      font-size: 15px;
+    }
+    .sale .cta {
+      background: #0284c7;
+      color: #fff;
+    }
+    .ops .cta {
+      background: #059669;
+      color: #fff;
+    }
+    .meta-footer {
+      margin-top: 20px;
+      text-align: center;
+      font-size: 13.5px;
+      color: #64748b;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header-card">
+      <div class="brand">
+        <img src="./ops/assets/logo.webp" alt="Simple CRM" onerror="this.style.display='none'" />
+        <div>
+          <h1>Simple CRM — Trạm Điều Hành Trực Tuyến 24/7</h1>
+          <p>Đồng bộ dữ liệu 2 chiều thời gian thực trên Hostinger • Đã bật bảo mật Mã PIN nội bộ</p>
+        </div>
+      </div>
+      <div class="status-row">
+        <div class="badge" id="syncStatusBadge">
+          <span class="dot"></span>
+          <span id="syncStatusText">Đang kiểm tra kết nối...</span>
+        </div>
+        <button type="button" class="btn-ota" onclick="window.SimpleCRMPinGate && window.SimpleCRMPinGate.checkOtaUpdate()">
+          ⚡ Kiểm tra bản cập nhật mới
+        </button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <a class="app-card sale" href="./sale/">
+        <div>
+          <div class="icon-box">📞</div>
+          <h2>CRM Sale Cold Call</h2>
+          <p>Quản lý danh sách gọi tiệm Nail Mỹ, lịch hẹn gọi lại, gửi Invoice Email qua Hostinger và tự động đẩy khách <strong>Closed Won</strong> sang bộ phận Vận hành.</p>
+        </div>
+        <div class="cta">
+          <span>Mở /crm/sale</span>
+          <span id="saleStatsText">Truy cập ngay →</span>
+        </div>
+      </a>
+
+      <a class="app-card ops" href="./ops/">
+        <div>
+          <div class="icon-box">🚀</div>
+          <h2>CRM Vận Hành Nội Bộ</h2>
+          <p>Bảng Kanban 3 cột (Setup Hồ sơ, Marketing, Account Manager), Auto-save 10 giây/lần, theo dõi giao máy POS, cảnh báo hạn gói và đồng bộ ngược tiến độ về Sale.</p>
+        </div>
+        <div class="cta">
+          <span>Mở /crm/ops</span>
+          <span id="opsStatsText">Truy cập ngay →</span>
+        </div>
+      </a>
+    </div>
+
+    <div class="meta-footer" id="buildInfoFooter">
+      Toàn bộ dữ liệu được lưu trữ bảo mật tại <code>/crm/data/</code> trên Hostinger và tự động sao lưu 90 ngày gần nhất.
+    </div>
+  </div>
+
+  <script>
+    (async function () {
+      try {
+        const res = await fetch("api.php?action=ping", { cache: "no-store" });
+        if (res.ok) {
+          const info = await res.json();
+          if (info && info.ok) {
+            document.getElementById("syncStatusText").textContent = "Hostinger PHP Realtime 24/7";
+            if (typeof info.wonCount === "number") {
+              document.getElementById("saleStatsText").textContent = info.wonCount + " đơn Won • Mở ngay →";
+            }
+            if (typeof info.fulfillmentCount === "number") {
+              document.getElementById("opsStatsText").textContent = info.fulfillmentCount + " tiệm đang quản lý →";
+            }
+            if (info.buildId) {
+              document.getElementById("buildInfoFooter").innerHTML =
+                "Phiên bản hệ thống: <strong>" + info.buildId + "</strong> • Tự động đồng bộ dữ liệu & tính năng mới trực tuyến.";
+            }
+          }
+        }
+      } catch (e) {
+        document.getElementById("syncStatusText").textContent = "Chế độ xem cục bộ";
+      }
+    })();
+  </script>
+</body>
+</html>
