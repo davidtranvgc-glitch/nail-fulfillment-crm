@@ -352,16 +352,22 @@
       } catch (_) {}
     }
 
-    // 4. Nếu máy local đang mở Cold Call CRM ở cổng 8895 -> đồng bộ ngược sang 8895
-    if (coldCallLocalAvailable && client.external_lead_id) {
-      try {
-        const base8895 = (bridgeConfig.coldCallLocalUrl || "http://127.0.0.1:8895").replace(/\/+$/, "");
-        await fetch(base8895 + "/api/fulfillment-reverse", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(snap)
-        });
-      } catch (_) {}
+    // 4. Nếu máy local đang mở Cold Call CRM ở cổng 8895 hoặc qua cổng HTTPS Relay -> đồng bộ ngược sang 8895
+    if (client.external_lead_id) {
+      const targets = [
+        (bridgeConfig.coldCallLocalUrl || "http://127.0.0.1:8895").replace(/\/+$/, ""),
+        (localStorage.getItem("simplecrm_mail_relay_url") || "").trim().replace(/\/+$/, "")
+      ].filter(Boolean);
+      for (const baseUrl of Array.from(new Set(targets))) {
+        try {
+          await fetch(baseUrl + "/api/fulfillment-reverse", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(snap)
+          });
+          break;
+        } catch (_) {}
+      }
     }
   }
 
@@ -526,28 +532,49 @@
       }
     }
 
-    // Nguồn 3: Máy chủ Cold Call Localhost cổng 8895 (nếu đang mở song song trên Windows)
+    // Nguồn 3: Máy chủ Cold Call Localhost cổng 8895 hoặc Cổng HTTPS Tunnel Trực Tuyến (đồng bộ cả đơn chốt từ máy bạn khác!)
+    const serverCandidates = [
+      (bridgeConfig.coldCallLocalUrl || "http://127.0.0.1:8895").replace(/\/+$/, ""),
+      (localStorage.getItem("simplecrm_mail_relay_url") || "").trim().replace(/\/+$/, "")
+    ];
     try {
-      const base8895 = (bridgeConfig.coldCallLocalUrl || "http://127.0.0.1:8895").replace(/\/+$/, "");
-      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-      const t = ctrl ? setTimeout(() => ctrl.abort(), 1800) : null;
-      const res = await fetch(base8895 + "/api/online-sync?since=0", {
-        cache: "no-store",
-        signal: ctrl ? ctrl.signal : undefined
-      });
-      if (t) clearTimeout(t);
-      if (res.ok) {
-        coldCallLocalAvailable = true;
-        const data = await res.json();
-        const leadsObj = (data && data.leads) || {};
-        for (const k of Object.keys(leadsObj)) {
-          const l = leadsObj[k];
-          if (l && l.status === "won" && !l.isDemo) {
-            collectedWonLeads.set(l.id || k, l);
+      const ghRes = await fetch("https://api.github.com/repos/davidtranvgc-glitch/nailflow-crm/contents/live-relay.json", { cache: "no-store" });
+      if (ghRes.ok) {
+        const ghMeta = await ghRes.json();
+        if (ghMeta && ghMeta.content) {
+          const dec = JSON.parse(atob(String(ghMeta.content).replace(/\s/g, "")));
+          if (dec && dec.relayUrl) {
+            const cleanRelay = dec.relayUrl.trim().replace(/\/+$/, "");
+            serverCandidates.push(cleanRelay);
+            try { localStorage.setItem("simplecrm_mail_relay_url", cleanRelay); } catch (_) {}
           }
         }
       }
     } catch (_) {}
+
+    for (const srvBase of Array.from(new Set(serverCandidates.filter((u) => /^https?:\/\//i.test(u))))) {
+      try {
+        const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const t = ctrl ? setTimeout(() => ctrl.abort(), 2500) : null;
+        const res = await fetch(srvBase + "/api/online-sync?since=0", {
+          cache: "no-store",
+          signal: ctrl ? ctrl.signal : undefined
+        });
+        if (t) clearTimeout(t);
+        if (res.ok) {
+          if (srvBase.includes("127.0.0.1")) coldCallLocalAvailable = true;
+          const data = await res.json();
+          const leadsObj = (data && data.leads) || {};
+          for (const k of Object.keys(leadsObj)) {
+            const l = leadsObj[k];
+            if (l && l.status === "won" && !l.isDemo) {
+              collectedWonLeads.set(l.id || k, l);
+            }
+          }
+          break;
+        }
+      } catch (_) {}
+    }
 
     // Nguồn 4: Phòng Firebase Cloud chung (nailflow_rooms/<room>/leads)
     if (bridgeConfig.firebaseDbUrl) {
