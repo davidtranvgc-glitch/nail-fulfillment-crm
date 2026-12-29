@@ -483,6 +483,9 @@
 
   async function tryFetchPingJson(pingUrl, timeoutMs) {
     try {
+      if (window.SimpleCRMPinGate && typeof window.SimpleCRMPinGate.waitUntilUnlocked === "function") {
+        await window.SimpleCRMPinGate.waitUntilUnlocked();
+      }
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs || 3500) : null;
       const res = await fetch(pingUrl, {
@@ -731,6 +734,9 @@
         "since=" + sinceRev + "&salesSince=" + salesSince + "&t=" + Date.now()
       );
 
+      if (window.SimpleCRMPinGate && typeof window.SimpleCRMPinGate.waitUntilUnlocked === "function") {
+        await window.SimpleCRMPinGate.waitUntilUnlocked();
+      }
       const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
       const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
       const res = await fetch(url, {
