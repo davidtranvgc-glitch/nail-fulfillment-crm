@@ -285,8 +285,9 @@
     }));
   }
 
-  // Khởi tạo 9 tiệm Nail thực tế tại Mỹ rải đều ở 3 cột để kiểm thử mọi tính năng ngay khi mở App
+  // Đã tắt hoàn toàn tự động khởi tạo Data Mẫu Demo — chỉ hiển thị khách hàng thực tế từ CRM Sale
   function buildInitialSeedClients() {
+    return [];
     const now = Date.now();
     const isoOffset = (daysDelta, hoursDelta = 0) =>
       new Date(now + daysDelta * DAY_MS + hoursDelta * HOUR_MS).toISOString();
@@ -874,8 +875,9 @@
     ];
   }
 
-  // Kịch bản giả lập nhận Webhook tự động từ App Cold Call CRM (để bấm test liên tục trên giao diện)
-  const MOCK_COLD_CALL_WEBHOOKS = [
+  // Đã tắt hoàn toàn dữ liệu mẫu giả lập Webhook
+  const MOCK_COLD_CALL_WEBHOOKS = [];
+  const _DISABLED_MOCK_COLD_CALL_WEBHOOKS = [
     {
       external_lead_id: "CC-WEBHOOK-2081",
       salonName: "Milano Nail Spa & Lounge",

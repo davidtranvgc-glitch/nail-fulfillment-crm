@@ -138,8 +138,13 @@
     if (!c) return false;
     const id = String(c.id || "");
     const ext = String(c.external_lead_id || "");
-    if (id.startsWith("client_seed_")) return true;
-    if (ext.startsWith("CC-WEBHOOK-")) return true;
+    const salon = String(c.salonName || "");
+    const phone = String(c.normalizedPhone || c.phone || "").replace(/\D/g, "");
+    if (c.isDemo) return true;
+    if (id.startsWith("client_seed_") || id.startsWith("DEMO_")) return true;
+    if (ext.startsWith("CC-WEBHOOK-") || ext.startsWith("DEMO_")) return true;
+    if (/\[MẪU\]/i.test(salon) || /Sync Test/i.test(salon)) return true;
+    if (/^\d{3}55501\d{2}$/.test(phone.slice(-10))) return true;
     const seedExtIds = new Set([
       "CC-WON-1041", "CC-WON-1035", "CC-WON-1049",
       "CC-WON-1028", "CC-WON-1022", "CC-WON-0912",
@@ -545,12 +550,19 @@
     );
 
     const isGithubPages = (window.location.hostname || "").endsWith("github.io");
+    const isLocalLoopbackHost =
+      window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
     const isHttpSameOrigin = window.location.protocol.startsWith("http") && !isGithubPages;
 
     let connected = null;
 
-    // ƯU TIÊN SỐ 1: Nếu đang chạy trực tiếp trên Hostinger (/crm/ops/) -> Kết nối api.php ngay lập tức (< 50ms)!
-    if (isHttpSameOrigin) {
+    // Nếu chạy cục bộ trên cổng 8896 -> kết nối trực tiếp vào cổng trung tâm 8895 trước để dùng chung 100% Database với bản Online!
+    if (isLocalLoopbackHost && window.location.port !== "8895") {
+      connected = await probeFulfillmentEndpoint("http://127.0.0.1:8895", 1500);
+    }
+
+    // ƯU TIÊN SỐ 1 TRÊN HOSTING: Nếu đang chạy trực tiếp trên Hostinger (/crm/ops/) -> Kết nối api.php ngay lập tức (< 50ms)!
+    if (!connected && isHttpSameOrigin) {
       connected = await probeFulfillmentEndpoint("", 3500);
     }
 
@@ -773,20 +785,55 @@
       const remoteClientsObj = payload.clients || {};
       const remoteDeletedObj = payload.deletedIds || {};
       const remoteWonLeads = Array.isArray(payload.wonLeads) ? payload.wonLeads : [];
+      const hasActiveWonSnapshot = Array.isArray(payload.activeWonLeadIds);
+      const activeWonIdSet = new Set(hasActiveWonSnapshot ? payload.activeWonLeadIds : []);
+      const activeWonPhoneSet = new Set(Array.isArray(payload.activeWonPhones) ? payload.activeWonPhones : []);
 
       const localMap = new Map(memoryClients.map((c) => [c.id, c]));
       let localChanged = false;
-      const localOnlyToUpload = [];
+      const revokedClientIds = [];
+      const activeRemoteWonKeys = new Set();
+      for (const wl of remoteWonLeads) {
+        if (!wl || wl.isDemo || isLegacySeedClient(wl)) continue;
+        if (wl.id) activeRemoteWonKeys.add("id:" + String(wl.id).trim());
+        const wp = Catalog.normalizeUSPhone(wl.phone);
+        if (wp && wp.length === 10) activeRemoteWonKeys.add("phone:" + wp);
+      }
+
+      // Dọn ngay mọi bản ghi mẫu / ảo hoặc các hồ sơ mà bên CRM Sale đã đổi khỏi trạng thái Chốt Thành Công / đã xóa ticket!
+      for (const [cid, cItem] of localMap.entries()) {
+        if (isLegacySeedClient(cItem)) {
+          localMap.delete(cid);
+          revokedClientIds.push(cid);
+          localChanged = true;
+          continue;
+        }
+        if (hasActiveWonSnapshot && cItem.external_lead_id && String(cItem.external_lead_id).startsWith("L_")) {
+          const stillWonById = activeWonIdSet.has(cItem.external_lead_id);
+          const stillWonByPhone = cItem.normalizedPhone && activeWonPhoneSet.has(cItem.normalizedPhone);
+          if (!stillWonById && !stillWonByPhone) {
+            localMap.delete(cid);
+            revokedClientIds.push(cid);
+            localChanged = true;
+            continue;
+          }
+        }
+        // Nếu Server đã đồng bộ xong mà bản ghi cục bộ không tồn tại trên Server & cũng không nằm trong hàng đợi pendingDelta -> xóa bản ghi cũ tồn đọng (tránh tự nạp lại data cũ)
+        const hasPendingUpsert = Boolean(pendingDelta.upserts && pendingDelta.upserts[cid]);
+        const matchesActiveWon =
+          (cItem.external_lead_id && activeRemoteWonKeys.has("id:" + cItem.external_lead_id)) ||
+          (cItem.normalizedPhone && activeRemoteWonKeys.has("phone:" + cItem.normalizedPhone));
+        if (!remoteClientsObj[cid] && !hasPendingUpsert && !matchesActiveWon) {
+          localMap.delete(cid);
+          localChanged = true;
+        }
+      }
 
       // Áp dụng các thẻ đã bị xóa trên máy khác
       for (const delId of Object.keys(remoteDeletedObj)) {
         if (localMap.has(delId)) {
-          const localItem = localMap.get(delId);
-          const delTime = remoteDeletedObj[delId] || "";
-          if (!delTime || (localItem.lastUpdatedAt || "") <= delTime) {
-            localMap.delete(delId);
-            localChanged = true;
-          }
+          localMap.delete(delId);
+          localChanged = true;
         }
       }
 
@@ -796,6 +843,15 @@
         const rRaw = remoteClientsObj[cid];
         if (!rRaw || !rRaw.id || isLegacySeedClient(rRaw)) continue;
         if (pendingDelta.deletedIds[cid]) continue;
+        if (
+          hasActiveWonSnapshot &&
+          rRaw.external_lead_id &&
+          String(rRaw.external_lead_id).startsWith("L_") &&
+          !activeWonIdSet.has(rRaw.external_lead_id)
+        ) {
+          revokedClientIds.push(cid);
+          continue;
+        }
 
         const existingLocal = localMap.get(cid);
         if (!existingLocal) {
@@ -807,20 +863,13 @@
         }
       }
 
-      // Nếu máy hiện tại có thẻ tạo sẵn từ trước mà Server chưa có (và chưa từng bị xóa) -> đẩy lên Server để các máy khác cùng thấy!
-      for (const [lid, lClient] of localMap.entries()) {
-        if (!remoteClientsObj[lid] && !remoteDeletedObj[lid] && !isLegacySeedClient(lClient)) {
-          localOnlyToUpload.push(lClient);
-        }
-      }
-
       if (localChanged) {
         await writeLocalOnly(Array.from(localMap.values()));
       }
 
-      if (localOnlyToUpload.length > 0) {
-        for (const item of localOnlyToUpload) {
-          queueClientUpsertDelta(item);
+      if (revokedClientIds.length > 0) {
+        for (const rcid of revokedClientIds) {
+          queueClientDeleteDelta(rcid);
         }
         await flushPendingDeltaToServer();
       }
@@ -1474,10 +1523,26 @@
         const msg = event.data;
         if (!msg) return;
         if (msg.type === "CLOSED_WON_DEAL" && msg.payload) {
+          if (isLegacySeedClient(msg.payload)) return;
+          const normP = Catalog.normalizeUSPhone(msg.payload.phone || "");
+          const extId = String(msg.payload.external_lead_id || "").trim();
+          // Nếu khách được chốt lại lần nữa sau khi từng đổi ý -> bỏ khỏi danh sách dismissed để nhận lại bình thường
+          if (extId) dismissedExternalIds.delete("id:" + extId);
+          if (normP) dismissedExternalIds.delete("phone:" + normP);
           const payload = msg.payload.packageName
             ? msg.payload
             : convertColdCallLeadToPayload(msg.payload);
           await receiveClosedDeal(payload, { source: "broadcast_bridge" });
+        } else if (msg.type === "REVOKE_CLOSED_WON_DEAL") {
+          const revExtId = String(msg.external_lead_id || "").trim();
+          const revPhone = Catalog.normalizeUSPhone(msg.phone || "");
+          const toRemove = memoryClients.filter((c) =>
+            (revExtId && c.external_lead_id === revExtId) ||
+            (revPhone && revPhone.length === 10 && c.normalizedPhone === revPhone)
+          );
+          for (const targetC of toRemove) {
+            await deleteClient(targetC.id, { fromColdCallRevoke: true });
+          }
         } else if (msg.type === "REQUEST_FULFILLMENT_STATUS_MAP") {
           publishReverseStatusMapToSharedStorage(memoryClients);
           bridgeChannel.postMessage({
@@ -2114,9 +2179,9 @@
     );
   }
 
-  async function deleteClient(clientId) {
+  async function deleteClient(clientId, options = {}) {
     const target = memoryClients.find((c) => c.id === clientId);
-    if (target) {
+    if (target && !options.fromColdCallRevoke) {
       markExternalLeadDismissed(target.external_lead_id, target.normalizedPhone);
     }
     memoryClients = memoryClients.filter((c) => c.id !== clientId);
@@ -2375,10 +2440,11 @@
     let cleaned = Array.isArray(existing) ? existing.map(sanitizeClientRecord) : [];
 
     const hadDemoSeeds = cleaned.some(isLegacySeedClient);
-    if (hadDemoSeeds || !localStorage.getItem(LS_DEMO_PURGED_FLAG)) {
+    if (hadDemoSeeds || !localStorage.getItem("simple_crm_purged_demo_seeds_v3")) {
       cleaned = cleaned.filter((c) => !isLegacySeedClient(c));
       try {
-        localStorage.setItem(LS_DEMO_PURGED_FLAG, "1");
+        localStorage.setItem("simple_crm_purged_demo_seeds_v3", "1");
+        localStorage.removeItem(LS_WON_OUTBOX_KEY);
       } catch (_) {}
       await writeLocalOnly(cleaned);
     } else {
