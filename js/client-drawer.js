@@ -1,11 +1,11 @@
 // ==========================================================================
-// Simple CRM — Slide-Over Client Drawer (React 18 JSX • +30% Typography Scale)
-// 4 Khối Cốt Lõi + Đồng bộ ngược 2 chiều thông tin & doanh số Upsell về CRM Sale
+// Simple CRM — Slide-Over Client Drawer (React 18 JSX • +30% Typography • 10s Auto-Save)
+// Tự động lưu mọi chỉnh sửa đang gõ dở mỗi 10 giây/lần + Đồng bộ ngược về CRM Sale
 // ==========================================================================
 
 window.CRMUI.runJSXModule(String.raw`
 (function () {
-  const { useState, useEffect } = window.React;
+  const { useState, useEffect, useRef } = window.React;
   const { Icon, formatUSD, formatDateVN, formatDateTimeVN, copyTextToClipboard } = window.CRMUI;
   const Catalog = window.FulfillmentCatalog;
   const DataService = window.FulfillmentDataService;
@@ -19,8 +19,12 @@ window.CRMUI.runJSXModule(String.raw`
   function ClientSlideOverDrawer({ client, onClose, showToast }) {
     const [editingVault, setEditingVault] = useState(false);
     const [vaultDraft, setVaultDraft] = useState({});
+    const [vaultDirty, setVaultDirty] = useState(false);
+
     const [editingInfo, setEditingInfo] = useState(false);
     const [infoDraft, setInfoDraft] = useState({});
+    const [infoDirty, setInfoDirty] = useState(false);
+
     const [taskRoleFilter, setTaskRoleFilter] = useState("ALL");
     const [newTaskRole, setNewTaskRole] = useState("Marketing");
     const [newTaskTitle, setNewTaskTitle] = useState("");
@@ -28,6 +32,7 @@ window.CRMUI.runJSXModule(String.raw`
 
     const [editingMetrics, setEditingMetrics] = useState(false);
     const [metricsDraft, setMetricsDraft] = useState({});
+    const [metricsDirty, setMetricsDirty] = useState(false);
 
     const [showRenewPanel, setShowRenewPanel] = useState(false);
     const [renewMode, setRenewMode] = useState("renew");
@@ -38,9 +43,12 @@ window.CRMUI.runJSXModule(String.raw`
 
     const [editingHandover, setEditingHandover] = useState(false);
     const [handoverDraft, setHandoverDraft] = useState("");
+    const [handoverDirty, setHandoverDirty] = useState(false);
 
     const [logAuthor, setLogAuthor] = useState("AM");
     const [logText, setLogText] = useState("");
+    const [confirmDelete, setConfirmDelete] = useState(false);
+    const [drawerAutoSavedTime, setDrawerAutoSavedTime] = useState("");
 
     useEffect(() => {
       if (!client) return;
@@ -57,21 +65,95 @@ window.CRMUI.runJSXModule(String.raw`
         stateCode: client.stateCode,
         preferredLanguage: client.preferredLanguage
       });
+      setVaultDirty(false);
+      setInfoDirty(false);
+      setMetricsDirty(false);
+      setHandoverDirty(false);
       setEditingVault(false);
       setEditingMetrics(false);
       setEditingInfo(false);
       setShowRenewPanel(false);
       setEditingHandover(false);
+      setConfirmDelete(false);
+      setDrawerAutoSavedTime("");
     }, [client && client.id]);
+
+    // Giữ tham chiếu mới nhất để bộ Auto-Save 10s tự động lưu các ô đang sửa dở trong Drawer
+    const liveRef = useRef({});
+    liveRef.current = {
+      client,
+      vaultDraft,
+      vaultDirty,
+      infoDraft,
+      infoDirty,
+      metricsDraft,
+      metricsDirty,
+      handoverDraft,
+      handoverDirty
+    };
 
     useEffect(() => {
       if (!client) return;
+      const flushDrawerEdits = async () => {
+        const cur = liveRef.current;
+        if (!cur.client) return;
+        if (!cur.vaultDirty && !cur.infoDirty && !cur.metricsDirty && !cur.handoverDirty) return;
+
+        await DataService.updateClient(cur.client.id, (c) => {
+          const next = { ...c };
+          if (cur.infoDirty) {
+            next.salonName = (cur.infoDraft.salonName || "").trim() || c.salonName;
+            next.ownerName = (cur.infoDraft.ownerName || "").trim() || c.ownerName;
+            next.phone = Catalog.formatUSPhone(cur.infoDraft.phone || c.phone);
+            next.normalizedPhone = Catalog.normalizeUSPhone(cur.infoDraft.phone || c.phone);
+            next.email = (cur.infoDraft.email || "").trim();
+            next.tableCount = Number(cur.infoDraft.tableCount) || c.tableCount;
+            next.address = (cur.infoDraft.address || "").trim();
+            next.stateCode = (cur.infoDraft.stateCode || "").trim().toUpperCase();
+            next.preferredLanguage = cur.infoDraft.preferredLanguage || c.preferredLanguage;
+          }
+          if (cur.vaultDirty) {
+            next.vault = { ...c.vault, ...cur.vaultDraft };
+          }
+          if (cur.metricsDirty) {
+            next.metrics = {
+              baselineRating: Number(cur.metricsDraft.baselineRating) || 0,
+              baselineReviews: Number(cur.metricsDraft.baselineReviews) || 0,
+              baselineWebSeo: String(cur.metricsDraft.baselineWebSeo || "").trim(),
+              currentRating: Number(cur.metricsDraft.currentRating) || 0,
+              currentReviews: Number(cur.metricsDraft.currentReviews) || 0,
+              currentWebSeo: String(cur.metricsDraft.currentWebSeo || "").trim()
+            };
+          }
+          if (cur.handoverDirty) {
+            next.salesHandoverNotes = (cur.handoverDraft || "").trim();
+          }
+          return next;
+        });
+
+        setVaultDirty(false);
+        setInfoDirty(false);
+        setMetricsDirty(false);
+        setHandoverDirty(false);
+        setDrawerAutoSavedTime(
+          new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+        );
+      };
+
+      const unreg = DataService.registerDraftAutoSave(flushDrawerEdits);
       const onKey = (e) => {
-        if (e.key === "Escape") onClose();
+        if (e.key === "Escape") {
+          flushDrawerEdits();
+          onClose();
+        }
       };
       window.addEventListener("keydown", onKey);
-      return () => window.removeEventListener("keydown", onKey);
-    }, [client, onClose]);
+      return () => {
+        flushDrawerEdits();
+        unreg();
+        window.removeEventListener("keydown", onKey);
+      };
+    }, [client && client.id, onClose]);
 
     if (!client) return null;
 
@@ -118,6 +200,7 @@ window.CRMUI.runJSXModule(String.raw`
         }),
         { author: "Setup", text: "🔗 Đã cập nhật liên kết trong Ngăn Tài Nguyên (Client Vault)." }
       );
+      setVaultDirty(false);
       setEditingVault(false);
       showToast("✅ Đã lưu các liên kết tài nguyên của tiệm!", "success");
     };
@@ -232,6 +315,7 @@ window.CRMUI.runJSXModule(String.raw`
             " rev)."
         }
       );
+      setMetricsDirty(false);
       setEditingMetrics(false);
       showToast("📊 Đã cập nhật bảng đối chiếu chỉ số!", "success");
     };
@@ -432,6 +516,7 @@ window.CRMUI.runJSXModule(String.raw`
         },
         { author: "Admin", text: "✏️ Cập nhật thông tin liên hệ của tiệm (Đã đồng bộ 2 chiều)." }
       );
+      setInfoDirty(false);
       setEditingInfo(false);
       showToast("✅ Đã lưu & đồng bộ ngược thông tin tiệm về CRM Sale!", "success");
     };
@@ -516,6 +601,11 @@ window.CRMUI.runJSXModule(String.raw`
                       <Icon name="ExternalLink" size={11} />
                     </a>
                   )}
+                  {drawerAutoSavedTime && (
+                    <span className="text-[13.5px] font-extrabold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full">
+                      💾 Tự lưu lúc {drawerAutoSavedTime}
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -523,7 +613,7 @@ window.CRMUI.runJSXModule(String.raw`
                   <button
                     type="button"
                     onClick={() => setEditingInfo(!editingInfo)}
-                    title="Sửa thông tin tiệm (tự đồng bộ ngược về CRM Sale)"
+                    title="Sửa thông tin tiệm (tự lưu 10s & đồng bộ ngược về CRM Sale)"
                     className="text-slate-400 hover:text-brand-cobalt p-1.5 rounded-lg hover:bg-sky-50"
                   >
                     <Icon name="Pencil" size={15} />
@@ -559,7 +649,7 @@ window.CRMUI.runJSXModule(String.raw`
                         showToast("📋 Đã copy Email: " + client.email, "info");
                       }}
                       className="flex items-center gap-1 text-teal-700 font-bold hover:underline"
-                      title="Bấm để copy Email (đồng bộ từ Sale)"
+                      title="Bấm để copy Email"
                     >
                       <Icon name="Mail" size={13} /> {client.email}
                     </button>
@@ -587,41 +677,61 @@ window.CRMUI.runJSXModule(String.raw`
                 <input
                   type="text"
                   value={infoDraft.salonName || ""}
-                  onChange={(e) => setInfoDraft({ ...infoDraft, salonName: e.target.value })}
+                  onChange={(e) => {
+                    setInfoDraft({ ...infoDraft, salonName: e.target.value });
+                    setInfoDirty(true);
+                    DataService.markDirty();
+                  }}
                   placeholder="Tên tiệm"
                   className="px-3 py-2 rounded-lg border border-slate-200 font-bold"
                 />
                 <input
                   type="text"
                   value={infoDraft.ownerName || ""}
-                  onChange={(e) => setInfoDraft({ ...infoDraft, ownerName: e.target.value })}
+                  onChange={(e) => {
+                    setInfoDraft({ ...infoDraft, ownerName: e.target.value });
+                    setInfoDirty(true);
+                    DataService.markDirty();
+                  }}
                   placeholder="Chủ tiệm"
                   className="px-3 py-2 rounded-lg border border-slate-200 font-semibold"
                 />
                 <input
                   type="text"
                   value={infoDraft.phone || ""}
-                  onChange={(e) => setInfoDraft({ ...infoDraft, phone: e.target.value })}
+                  onChange={(e) => {
+                    setInfoDraft({ ...infoDraft, phone: e.target.value });
+                    setInfoDirty(true);
+                    DataService.markDirty();
+                  }}
                   placeholder="Số điện thoại"
                   className="px-3 py-2 rounded-lg border border-slate-200 font-bold"
                 />
                 <input
                   type="email"
                   value={infoDraft.email || ""}
-                  onChange={(e) => setInfoDraft({ ...infoDraft, email: e.target.value })}
+                  onChange={(e) => {
+                    setInfoDraft({ ...infoDraft, email: e.target.value });
+                    setInfoDirty(true);
+                    DataService.markDirty();
+                  }}
                   placeholder="Email chủ tiệm"
                   className="px-3 py-2 rounded-lg border border-slate-200"
                 />
                 <input
                   type="text"
                   value={infoDraft.address || ""}
-                  onChange={(e) => setInfoDraft({ ...infoDraft, address: e.target.value })}
+                  onChange={(e) => {
+                    setInfoDraft({ ...infoDraft, address: e.target.value });
+                    setInfoDirty(true);
+                    DataService.markDirty();
+                  }}
                   placeholder="Địa chỉ"
                   className="px-3 py-2 rounded-lg border border-slate-200"
                 />
                 <div className="flex gap-1.5">
                   <button type="submit" className="flex-1 bg-brand-cobalt text-white font-bold rounded-lg py-2">
-                    Lưu &amp; Đồng bộ
+                    Lưu ngay
                   </button>
                   <button
                     type="button"
@@ -692,7 +802,7 @@ window.CRMUI.runJSXModule(String.raw`
 
           {/* ================= NỘI DUNG 4 KHỐI CỐT LÕI ================= */}
           <div className="flex-1 overflow-y-auto p-6 space-y-6 bg-slate-50/50">
-            {/* KHỐI 1: NGĂN TÀI NGUYÊN TẬP TRUNG (CLIENT VAULT) */}
+            {/* KHỐI 1: NGĂN TÀI NGUYÊN TẬP TRUNG */}
             <section className="bg-white border border-sky-100 rounded-2xl p-4 shadow-card space-y-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-black text-slate-800 flex items-center gap-2">
@@ -756,7 +866,11 @@ window.CRMUI.runJSXModule(String.raw`
                       <input
                         type="text"
                         value={vaultDraft.googleMapsUrl || ""}
-                        onChange={(e) => setVaultDraft({ ...vaultDraft, googleMapsUrl: e.target.value })}
+                        onChange={(e) => {
+                          setVaultDraft({ ...vaultDraft, googleMapsUrl: e.target.value });
+                          setVaultDirty(true);
+                          DataService.markDirty();
+                        }}
                         placeholder="https://maps.google.com/..."
                         className="w-full px-3 py-2 rounded-lg bg-white border border-slate-200"
                       />
@@ -766,7 +880,11 @@ window.CRMUI.runJSXModule(String.raw`
                       <input
                         type="text"
                         value={vaultDraft.driveFolderUrl || ""}
-                        onChange={(e) => setVaultDraft({ ...vaultDraft, driveFolderUrl: e.target.value })}
+                        onChange={(e) => {
+                          setVaultDraft({ ...vaultDraft, driveFolderUrl: e.target.value });
+                          setVaultDirty(true);
+                          DataService.markDirty();
+                        }}
                         placeholder="https://drive.google.com/..."
                         className="w-full px-3 py-2 rounded-lg bg-white border border-slate-200"
                       />
@@ -776,7 +894,11 @@ window.CRMUI.runJSXModule(String.raw`
                       <input
                         type="text"
                         value={vaultDraft.onboardingFormUrl || ""}
-                        onChange={(e) => setVaultDraft({ ...vaultDraft, onboardingFormUrl: e.target.value })}
+                        onChange={(e) => {
+                          setVaultDraft({ ...vaultDraft, onboardingFormUrl: e.target.value });
+                          setVaultDirty(true);
+                          DataService.markDirty();
+                        }}
                         placeholder="https://forms.gle/..."
                         className="w-full px-3 py-2 rounded-lg bg-white border border-slate-200"
                       />
@@ -786,7 +908,11 @@ window.CRMUI.runJSXModule(String.raw`
                       <input
                         type="text"
                         value={vaultDraft.invoicePdfUrl || ""}
-                        onChange={(e) => setVaultDraft({ ...vaultDraft, invoicePdfUrl: e.target.value })}
+                        onChange={(e) => {
+                          setVaultDraft({ ...vaultDraft, invoicePdfUrl: e.target.value });
+                          setVaultDirty(true);
+                          DataService.markDirty();
+                        }}
                         placeholder="https://.../invoice.pdf"
                         className="w-full px-3 py-2 rounded-lg bg-white border border-slate-200"
                       />
@@ -796,26 +922,35 @@ window.CRMUI.runJSXModule(String.raw`
                       <input
                         type="text"
                         value={vaultDraft.websiteUrl || ""}
-                        onChange={(e) => setVaultDraft({ ...vaultDraft, websiteUrl: e.target.value })}
+                        onChange={(e) => {
+                          setVaultDraft({ ...vaultDraft, websiteUrl: e.target.value });
+                          setVaultDirty(true);
+                          DataService.markDirty();
+                        }}
                         placeholder="https://..."
                         className="w-full px-3 py-2 rounded-lg bg-white border border-slate-200"
                       />
                     </div>
                   </div>
-                  <div className="flex justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setEditingVault(false)}
-                      className="px-3.5 py-2 rounded-lg bg-white text-slate-600 font-bold border border-slate-200"
-                    >
-                      Hủy
-                    </button>
-                    <button
-                      type="submit"
-                      className="px-4 py-2 rounded-lg bg-brand-cobalt text-white font-extrabold"
-                    >
-                      Lưu liên kết Vault
-                    </button>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[13.5px] text-sky-700 font-semibold">
+                      💾 Tự động lưu mỗi 10 giây khi đang nhập
+                    </span>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingVault(false)}
+                        className="px-3.5 py-2 rounded-lg bg-white text-slate-600 font-bold border border-slate-200"
+                      >
+                        Đóng
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-4 py-2 rounded-lg bg-brand-cobalt text-white font-extrabold"
+                      >
+                        Lưu ngay
+                      </button>
+                    </div>
                   </div>
                 </form>
               )}
@@ -1127,7 +1262,11 @@ window.CRMUI.runJSXModule(String.raw`
                         min="0"
                         max="5"
                         value={metricsDraft.baselineRating || ""}
-                        onChange={(e) => setMetricsDraft({ ...metricsDraft, baselineRating: e.target.value })}
+                        onChange={(e) => {
+                          setMetricsDraft({ ...metricsDraft, baselineRating: e.target.value });
+                          setMetricsDirty(true);
+                          DataService.markDirty();
+                        }}
                         className="w-full px-3 py-2 rounded-lg bg-white border border-slate-200 font-bold"
                       />
                     </div>
@@ -1137,7 +1276,11 @@ window.CRMUI.runJSXModule(String.raw`
                         type="number"
                         min="0"
                         value={metricsDraft.baselineReviews || ""}
-                        onChange={(e) => setMetricsDraft({ ...metricsDraft, baselineReviews: e.target.value })}
+                        onChange={(e) => {
+                          setMetricsDraft({ ...metricsDraft, baselineReviews: e.target.value });
+                          setMetricsDirty(true);
+                          DataService.markDirty();
+                        }}
                         className="w-full px-3 py-2 rounded-lg bg-white border border-slate-200 font-bold"
                       />
                     </div>
@@ -1149,7 +1292,11 @@ window.CRMUI.runJSXModule(String.raw`
                         min="0"
                         max="5"
                         value={metricsDraft.currentRating || ""}
-                        onChange={(e) => setMetricsDraft({ ...metricsDraft, currentRating: e.target.value })}
+                        onChange={(e) => {
+                          setMetricsDraft({ ...metricsDraft, currentRating: e.target.value });
+                          setMetricsDirty(true);
+                          DataService.markDirty();
+                        }}
                         className="w-full px-3 py-2 rounded-lg bg-white border border-emerald-300 font-bold text-emerald-800"
                       />
                     </div>
@@ -1159,7 +1306,11 @@ window.CRMUI.runJSXModule(String.raw`
                         type="number"
                         min="0"
                         value={metricsDraft.currentReviews || ""}
-                        onChange={(e) => setMetricsDraft({ ...metricsDraft, currentReviews: e.target.value })}
+                        onChange={(e) => {
+                          setMetricsDraft({ ...metricsDraft, currentReviews: e.target.value });
+                          setMetricsDirty(true);
+                          DataService.markDirty();
+                        }}
                         className="w-full px-3 py-2 rounded-lg bg-white border border-emerald-300 font-bold text-emerald-800"
                       />
                     </div>
@@ -1170,7 +1321,11 @@ window.CRMUI.runJSXModule(String.raw`
                       <input
                         type="text"
                         value={metricsDraft.baselineWebSeo || ""}
-                        onChange={(e) => setMetricsDraft({ ...metricsDraft, baselineWebSeo: e.target.value })}
+                        onChange={(e) => {
+                          setMetricsDraft({ ...metricsDraft, baselineWebSeo: e.target.value });
+                          setMetricsDirty(true);
+                          DataService.markDirty();
+                        }}
                         className="w-full px-3 py-2 rounded-lg bg-white border border-slate-200"
                       />
                     </div>
@@ -1179,25 +1334,34 @@ window.CRMUI.runJSXModule(String.raw`
                       <input
                         type="text"
                         value={metricsDraft.currentWebSeo || ""}
-                        onChange={(e) => setMetricsDraft({ ...metricsDraft, currentWebSeo: e.target.value })}
+                        onChange={(e) => {
+                          setMetricsDraft({ ...metricsDraft, currentWebSeo: e.target.value });
+                          setMetricsDirty(true);
+                          DataService.markDirty();
+                        }}
                         className="w-full px-3 py-2 rounded-lg bg-white border border-emerald-300"
                       />
                     </div>
                   </div>
-                  <div className="flex justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setEditingMetrics(false)}
-                      className="px-3.5 py-2 rounded-lg bg-white text-slate-600 font-bold border border-slate-200"
-                    >
-                      Hủy
-                    </button>
-                    <button
-                      type="submit"
-                      className="px-4 py-2 rounded-lg bg-emerald-600 text-white font-extrabold"
-                    >
-                      Lưu chỉ số
-                    </button>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[13.5px] text-emerald-800 font-semibold">
+                      💾 Tự động lưu mỗi 10 giây khi đang nhập
+                    </span>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingMetrics(false)}
+                        className="px-3.5 py-2 rounded-lg bg-white text-slate-600 font-bold border border-slate-200"
+                      >
+                        Đóng
+                      </button>
+                      <button
+                        type="submit"
+                        className="px-4 py-2 rounded-lg bg-emerald-600 text-white font-extrabold"
+                      >
+                        Lưu ngay
+                      </button>
+                    </div>
                   </div>
                 </form>
               )}
@@ -1499,24 +1663,34 @@ window.CRMUI.runJSXModule(String.raw`
                     <textarea
                       rows={3}
                       value={handoverDraft}
-                      onChange={(e) => setHandoverDraft(e.target.value)}
+                      onChange={(e) => {
+                        setHandoverDraft(e.target.value);
+                        setHandoverDirty(true);
+                        DataService.markDirty();
+                      }}
                       className="w-full text-xs p-3 rounded-xl bg-white border border-amber-300"
                     />
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await DataService.updateClient(
-                          client.id,
-                          { salesHandoverNotes: handoverDraft.trim() },
-                          { author: "Admin", text: "📌 Cập nhật nội dung Ghi chú bàn giao từ Sale." }
-                        );
-                        setEditingHandover(false);
-                        showToast("📌 Đã lưu ghi chú bàn giao!", "success");
-                      }}
-                      className="px-3.5 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-extrabold"
-                    >
-                      Lưu ghi chú ghim
-                    </button>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[13.5px] text-amber-800 font-semibold">
+                        💾 Tự lưu 10 giây/lần khi đang gõ
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await DataService.updateClient(
+                            client.id,
+                            { salesHandoverNotes: handoverDraft.trim() },
+                            { author: "Admin", text: "📌 Cập nhật nội dung Ghi chú bàn giao từ Sale." }
+                          );
+                          setHandoverDirty(false);
+                          setEditingHandover(false);
+                          showToast("📌 Đã lưu ghi chú bàn giao!", "success");
+                        }}
+                        className="px-3.5 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-extrabold"
+                      >
+                        Lưu ngay
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <p className="text-xs text-amber-950/90 leading-relaxed whitespace-pre-line font-medium">
@@ -1567,6 +1741,41 @@ window.CRMUI.runJSXModule(String.raw`
                     </div>
                   </div>
                 ))}
+              </div>
+
+              {/* Xóa hồ sơ tiệm (nếu cần) */}
+              <div className="pt-3 border-t border-slate-100 flex items-center justify-end">
+                {!confirmDelete ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(true)}
+                    className="text-[14.5px] font-bold text-slate-400 hover:text-rose-600 flex items-center gap-1 transition"
+                  >
+                    <Icon name="Trash2" size={13} /> Xóa hồ sơ tiệm này
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold text-rose-600">Xác nhận xóa vĩnh viễn hồ sơ này?</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await DataService.deleteClient(client.id);
+                        showToast("🗑️ Đã xóa hồ sơ " + client.salonName, "info");
+                        onClose();
+                      }}
+                      className="px-3 py-1 rounded-lg bg-rose-600 text-white text-xs font-extrabold"
+                    >
+                      Xóa ngay
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(false)}
+                      className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600 text-xs font-bold"
+                    >
+                      Hủy
+                    </button>
+                  </div>
+                )}
               </div>
             </section>
           </div>

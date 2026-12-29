@@ -1,6 +1,8 @@
 // ==========================================================================
 // Simple CRM — Main Post-Sales & Fulfillment Kanban Application (React 18 JSX)
-// Cỡ chữ toàn hệ thống +30% rõ nét + Đồng bộ 2 chiều tự động với CRM Sale Cold Call
+// - Đã gỡ sạch toàn bộ data mẫu (Khởi chạy sạch 100% cho vận hành thực tế)
+// - Hiển thị trực tiếp trạng thái Auto-Save 10 giây/lần trên Header
+// - Cỡ chữ +30% rõ nét & Đồng bộ 2 chiều với CRM Sale Cold Call
 // ==========================================================================
 
 window.CRMUI.runJSXModule(String.raw`
@@ -105,7 +107,6 @@ window.CRMUI.runJSXModule(String.raw`
           isJustArrived ? "card-just-arrived" : ""
         ].join(" ")}
       >
-        {/* Cảnh báo ĐÈN CAM */}
         {sig.isStagnantOrange && (
           <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-orange-100/90 border border-orange-300 text-[14.5px] font-extrabold text-orange-900">
             <span className="flex items-center gap-1.5">
@@ -118,7 +119,6 @@ window.CRMUI.runJSXModule(String.raw`
           </div>
         )}
 
-        {/* Cảnh báo ĐÈN ĐỎ */}
         {sig.isExpiringRed && (
           <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-rose-100 border border-rose-300 text-[14.5px] font-extrabold text-rose-800">
             <span className="flex items-center gap-1.5">
@@ -133,7 +133,6 @@ window.CRMUI.runJSXModule(String.raw`
           </div>
         )}
 
-        {/* Hàng đầu: Nhãn phân luồng Fast-Track / Full-Track + Giá trị đơn */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             {client.trackType === "fast_track" ? (
@@ -160,7 +159,6 @@ window.CRMUI.runJSXModule(String.raw`
           </div>
         </div>
 
-        {/* Tên tiệm & Chủ tiệm */}
         <div>
           <div className="flex items-start justify-between gap-2">
             <h4 className="text-[19.5px] font-black text-slate-900 group-hover:text-brand-cobalt leading-snug transition">
@@ -189,7 +187,6 @@ window.CRMUI.runJSXModule(String.raw`
           </div>
         </div>
 
-        {/* CỘT 1 */}
         {client.stage === "onboarding" && (
           <div className="space-y-2 pt-0.5">
             <div className="flex flex-wrap items-center gap-2">
@@ -243,7 +240,6 @@ window.CRMUI.runJSXModule(String.raw`
           </div>
         )}
 
-        {/* CỘT 2 */}
         {client.stage === "setup" && (
           <div className="space-y-2 pt-0.5">
             <div className="bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2 text-[14.5px] flex items-center justify-between gap-2">
@@ -286,7 +282,6 @@ window.CRMUI.runJSXModule(String.raw`
           </div>
         )}
 
-        {/* CỘT 3 */}
         {client.stage === "active" && (
           <div className="space-y-2 pt-0.5">
             {client.metrics.baselineRating > 0 && (
@@ -325,7 +320,6 @@ window.CRMUI.runJSXModule(String.raw`
           </div>
         )}
 
-        {/* Thanh tiến độ Checklist x/y việc */}
         <div className="pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
           <div className="flex-1 flex items-center gap-2">
             <div className="flex-1 h-2 bg-slate-100 rounded-full overflow-hidden">
@@ -369,6 +363,9 @@ window.CRMUI.runJSXModule(String.raw`
     const [clients, setClients] = useState([]);
     const [loading, setLoading] = useState(true);
     const [bridgeStatus, setBridgeStatus] = useState(() => DataService.getBridgeStatus());
+    const [autoSaveState, setAutoSaveState] = useState(() => DataService.getAutoSaveState());
+    const [justAutoSavedPulse, setJustAutoSavedPulse] = useState(false);
+
     const [roleFilter, setRoleFilter] = useState("ALL");
     const [trackFilter, setTrackFilter] = useState("ALL");
     const [searchQuery, setSearchQuery] = useState("");
@@ -408,6 +405,14 @@ window.CRMUI.runJSXModule(String.raw`
         if (!mounted) return;
         setClients(nextClients);
         setBridgeStatus(DataService.getBridgeStatus());
+        setAutoSaveState(DataService.getAutoSaveState());
+
+        if (meta && meta.type === "autosave_completed") {
+          setJustAutoSavedPulse(true);
+          setTimeout(() => {
+            if (mounted) setJustAutoSavedPulse(false);
+          }, 1600);
+        }
 
         if (meta && (meta.type === "deal_created" || meta.type === "deal_merged") && meta.clientId) {
           flashArrivedCard(meta.clientId);
@@ -423,6 +428,7 @@ window.CRMUI.runJSXModule(String.raw`
         if (!mounted) return;
         setClients(initial);
         setBridgeStatus(DataService.getBridgeStatus());
+        setAutoSaveState(DataService.getAutoSaveState());
         setLoading(false);
 
         const hash = window.location.hash || "";
@@ -636,25 +642,6 @@ window.CRMUI.runJSXModule(String.raw`
       );
     };
 
-    const handleSimulateWebhook = async () => {
-      const res = await DataService.simulateColdCallWebhook();
-      if (res.action === "created") {
-        showToast(
-          "⚡ [Webhook Cold Call] Đổ tự động tiệm \"" +
-            res.client.salonName +
-            "\" (" +
-            (res.client.trackType === "fast_track" ? "Fast-Track" : "Full-Track") +
-            ") vào Cột 1!",
-          "success"
-        );
-      } else {
-        showToast(
-          "🔄 [Webhook Cold Call] Trùng SĐT — Đã gộp cập nhật vào hồ sơ " + res.client.salonName,
-          "info"
-        );
-      }
-    };
-
     const handleSyncFromColdCallManual = async () => {
       const res = await DataService.syncClosedWonFromColdCall({ silent: false });
       if (res.created > 0 || res.merged > 0) {
@@ -670,10 +657,15 @@ window.CRMUI.runJSXModule(String.raw`
         showToast("✓ Toàn bộ " + res.foundWon + " đơn Đã Chốt bên CRM Sale đều đã khớp 100%!", "info");
       } else {
         showToast(
-          "Chưa có đơn Closed Won mới nào bên CRM Sale (Khi Sale bấm Chốt Thành Công, đơn sẽ tự đổ sang đây).",
+          "Hiện chưa có đơn Closed Won nào bên CRM Sale (Khi Sale bấm Chốt Thành Công, đơn sẽ tự đổ sang đây).",
           "info"
         );
       }
+    };
+
+    const handleManualSaveClick = async () => {
+      await DataService.runAutoSaveNow("manual_click");
+      showToast("💾 Đã lưu toàn bộ dữ liệu ngay tức thì! (Auto-save vẫn chạy đều 10s/lần)", "success");
     };
 
     const handleOpenDrawer = (id) => {
@@ -693,6 +685,14 @@ window.CRMUI.runJSXModule(String.raw`
     if (loading) {
       return null;
     }
+
+    const lastSavedTimeText = autoSaveState.lastAutoSavedAt
+      ? new Date(autoSaveState.lastAutoSavedAt).toLocaleTimeString("vi-VN", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit"
+        })
+      : "--:--:--";
 
     return (
       <div className="min-h-screen flex flex-col">
@@ -720,7 +720,7 @@ window.CRMUI.runJSXModule(String.raw`
         {/* ================= TOP HEADER BAR ================= */}
         <header className="sticky top-0 z-30 bg-white/94 backdrop-blur-md border-b border-sky-100 shadow-2xs">
           <div className="max-w-[1880px] mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-            {/* Brand */}
+            {/* Brand + Auto-Save 10s Status */}
             <div className="flex items-center gap-3.5">
               <div className="brand-logo-box" style={{ width: "50px", height: "50px" }}>
                 <img
@@ -734,10 +734,31 @@ window.CRMUI.runJSXModule(String.raw`
                 />
               </div>
               <div>
-                <div className="flex flex-wrap items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2">
                   <h1 className="text-lg sm:text-xl font-black tracking-tight text-slate-900">
                     Simple CRM <span className="text-brand-cobalt">Fulfillment</span>
                   </h1>
+
+                  {/* Huy hiệu Auto-Save 10 giây/lần trực tiếp */}
+                  <button
+                    type="button"
+                    onClick={handleManualSaveClick}
+                    title="Hệ thống tự động lưu định kỳ mỗi 10 giây/lần. Bấm để lưu ngay tức thì!"
+                    className={[
+                      "inline-flex items-center gap-1.5 text-[14.5px] font-extrabold px-3 py-0.5 rounded-full border transition",
+                      justAutoSavedPulse
+                        ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                        : "bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200"
+                    ].join(" ")}
+                  >
+                    <Icon name={autoSaveState.isAutoSaving ? "Loader" : "CheckCircle2"} size={12} />
+                    <span>
+                      {autoSaveState.isAutoSaving
+                        ? "Đang tự lưu..."
+                        : "Auto-save 10s • " + lastSavedTimeText}
+                    </span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => {
@@ -750,8 +771,8 @@ window.CRMUI.runJSXModule(String.raw`
                     <span className="w-2.5 h-2.5 rounded-full bg-teal-500 dot-live-pulse" />
                     <span>
                       {bridgeStatus.firebaseConnected
-                        ? "Cloud Live • Đồng bộ 2 chiều"
-                        : "Đồng bộ 2 chiều Sale CRM"}
+                        ? "Cloud Live • 2 chiều"
+                        : "Nối 2 chiều Sale CRM"}
                     </span>
                   </button>
                 </div>
@@ -781,7 +802,7 @@ window.CRMUI.runJSXModule(String.raw`
               </div>
             </div>
 
-            {/* Cụm nút hành động chính: Mở CRM Sale, Đồng bộ Đơn Sale, Giả lập Webhook, Online/IO, + Tiếp Nhận Deal */}
+            {/* Cụm nút hành động chính (Gọn sạch, không có nút tạo data mẫu) */}
             <div className="flex flex-wrap items-center gap-2">
               <a
                 href={bridgeStatus.coldCallAppUrl}
@@ -802,16 +823,6 @@ window.CRMUI.runJSXModule(String.raw`
               >
                 <Icon name="RefreshCw" size={14} className="text-teal-600" />
                 <span>Đồng bộ Đơn Sale</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleSimulateWebhook}
-                title="Test bắn 1 đơn mẫu từ App Cold Call vào Cột 1"
-                className="px-3 py-2 rounded-xl bg-white hover:bg-amber-50 text-slate-700 border border-slate-200 text-xs font-extrabold flex items-center gap-1.5 transition"
-              >
-                <Icon name="Webhook" size={14} className="text-amber-600" />
-                <span>Test Webhook</span>
               </button>
 
               <button
@@ -1142,8 +1153,17 @@ window.CRMUI.runJSXModule(String.raw`
 
               <div className="space-y-3.5 flex-1">
                 {col1List.length === 0 ? (
-                  <div className="py-12 px-4 text-center border-2 border-dashed border-sky-200 rounded-2xl bg-white/50 text-xs text-slate-500 font-semibold">
-                    Không có tiệm nào đang chờ kích hoạt theo bộ lọc hiện tại.
+                  <div className="py-12 px-5 text-center border-2 border-dashed border-sky-200 rounded-2xl bg-white/60 space-y-3">
+                    <div className="text-xs text-slate-500 font-semibold leading-relaxed">
+                      Chưa có đơn mới chờ kích hoạt. Khách chốt thành công bên <strong>CRM Sale</strong> sẽ tự động đổ về đây, hoặc bạn có thể thêm trực tiếp:
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIntakeOpen(true)}
+                      className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-2xs transition"
+                    >
+                      <Icon name="Plus" size={14} /> Tiếp Nhận Deal Mới
+                    </button>
                   </div>
                 ) : (
                   col1List.map(({ client, sig }) => (
@@ -1199,8 +1219,8 @@ window.CRMUI.runJSXModule(String.raw`
 
               <div className="space-y-3.5 flex-1">
                 {col2List.length === 0 ? (
-                  <div className="py-12 px-4 text-center border-2 border-dashed border-indigo-200 rounded-2xl bg-white/50 text-xs text-slate-500 font-semibold">
-                    Không có tiệm Full-Track nào đang cài đặt kỹ thuật.
+                  <div className="py-12 px-5 text-center border-2 border-dashed border-indigo-200 rounded-2xl bg-white/60 text-xs text-slate-500 font-semibold leading-relaxed">
+                    Chưa có tiệm Full-Track nào đang ở bước cài đặt kỹ thuật &amp; gửi máy POS.
                   </div>
                 ) : (
                   col2List.map(({ client, sig }) => (
@@ -1252,7 +1272,6 @@ window.CRMUI.runJSXModule(String.raw`
                   </div>
                 </div>
 
-                {/* SMART FILTER PILLS */}
                 <div className="flex flex-wrap gap-1.5">
                   {[
                     { id: "all", label: "Tất cả đang chạy", count: kpiStats.c3Counts.all },
@@ -1294,8 +1313,12 @@ window.CRMUI.runJSXModule(String.raw`
 
               <div className="space-y-3.5 flex-1">
                 {col3List.length === 0 ? (
-                  <div className="py-12 px-4 text-center border-2 border-dashed border-emerald-200 rounded-2xl bg-white/50 text-xs text-slate-500 font-semibold space-y-2.5">
-                    <div>Không có tiệm nào khớp nhãn lọc này trên Cột 3.</div>
+                  <div className="py-12 px-5 text-center border-2 border-dashed border-emerald-200 rounded-2xl bg-white/60 text-xs text-slate-500 font-semibold space-y-2.5 leading-relaxed">
+                    <div>
+                      {col3SmartFilter === "all"
+                        ? "Chưa có tiệm nào đang vận hành ở Cột 3."
+                        : "Không có tiệm nào khớp nhãn lọc này trên Cột 3."}
+                    </div>
                     {col3SmartFilter !== "all" && (
                       <button
                         type="button"
@@ -1337,7 +1360,6 @@ window.CRMUI.runJSXModule(String.raw`
           isOpen={bridgeModalOpen}
           onClose={() => setBridgeModalOpen(false)}
           initialTab={bridgeModalTab}
-          onSimulateWebhook={handleSimulateWebhook}
           onSyncColdCallNow={handleSyncFromColdCallManual}
           showToast={showToast}
         />

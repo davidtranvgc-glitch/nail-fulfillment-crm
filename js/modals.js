@@ -1,6 +1,6 @@
 // ==========================================================================
-// Simple CRM — Modals Module (React 18 JSX • +30% Typography Scale)
-// 1. IntakeDealModal: "+ Tiếp Nhận Deal Mới" (15-Second Intake Modal)
+// Simple CRM — Modals Module (React 18 JSX • +30% Typography • 10s Auto-Save)
+// 1. IntakeDealModal: "+ Tiếp Nhận Deal Mới" (Tự lưu nháp mỗi 10s chống mất chữ đang gõ)
 // 2. DataBridgeModal: Đồng bộ Online 2 chiều với CRM Sale Cold Call & Import/Export
 // ==========================================================================
 
@@ -11,38 +11,122 @@ window.CRMUI.runJSXModule(String.raw`
   const Catalog = window.FulfillmentCatalog;
   const DataService = window.FulfillmentDataService;
 
+  const LS_INTAKE_DRAFT_KEY = "simple_crm_intake_form_draft_v1";
+
+  function readIntakeDraft() {
+    try {
+      const raw = localStorage.getItem(LS_INTAKE_DRAFT_KEY);
+      if (raw) return JSON.parse(raw) || null;
+    } catch (_) {}
+    return null;
+  }
+
   // ========================================================================
-  // 1. MODAL "+ TIẾP NHẬN DEAL MỚI" (15-SECOND INTAKE MODAL)
+  // 1. MODAL "+ TIẾP NHẬN DEAL MỚI" (15-SECOND INTAKE MODAL + DRAFT AUTO-SAVE)
   // ========================================================================
   function IntakeDealModal({ isOpen, onClose, onCreated, showToast }) {
     const defaultPkg = Catalog.SERVICE_PACKAGES[1];
+    const savedDraft = readIntakeDraft();
 
-    const [salonName, setSalonName] = useState("");
-    const [ownerName, setOwnerName] = useState("");
-    const [phone, setPhone] = useState("");
-    const [email, setEmail] = useState("");
-    const [tableCount, setTableCount] = useState("12");
-    const [address, setAddress] = useState("");
-    const [stateCode, setStateCode] = useState("");
-    const [preferredLanguage, setPreferredLanguage] = useState("Tiếng Việt");
-    const [googleMapsUrl, setGoogleMapsUrl] = useState("");
-    const [salesRep, setSalesRep] = useState("Leon");
-    const [salesHandoverNotes, setSalesHandoverNotes] = useState("");
-    const [selectedPkgId, setSelectedPkgId] = useState(defaultPkg.id);
-    const [customPkgName, setCustomPkgName] = useState(defaultPkg.name);
-    const [dealValue, setDealValue] = useState(String(defaultPkg.defaultPrice));
-    const [billingCycle, setBillingCycle] = useState(defaultPkg.billingCycle);
-    const [paymentStatus, setPaymentStatus] = useState("Đã thanh toán");
-    const [externalLeadId, setExternalLeadId] = useState("");
+    const [salonName, setSalonName] = useState((savedDraft && savedDraft.salonName) || "");
+    const [ownerName, setOwnerName] = useState((savedDraft && savedDraft.ownerName) || "");
+    const [phone, setPhone] = useState((savedDraft && savedDraft.phone) || "");
+    const [email, setEmail] = useState((savedDraft && savedDraft.email) || "");
+    const [tableCount, setTableCount] = useState((savedDraft && savedDraft.tableCount) || "12");
+    const [address, setAddress] = useState((savedDraft && savedDraft.address) || "");
+    const [stateCode, setStateCode] = useState((savedDraft && savedDraft.stateCode) || "");
+    const [preferredLanguage, setPreferredLanguage] = useState((savedDraft && savedDraft.preferredLanguage) || "Tiếng Việt");
+    const [googleMapsUrl, setGoogleMapsUrl] = useState((savedDraft && savedDraft.googleMapsUrl) || "");
+    const [salesRep, setSalesRep] = useState((savedDraft && savedDraft.salesRep) || "Leon");
+    const [salesHandoverNotes, setSalesHandoverNotes] = useState((savedDraft && savedDraft.salesHandoverNotes) || "");
+    const [selectedPkgId, setSelectedPkgId] = useState((savedDraft && savedDraft.selectedPkgId) || defaultPkg.id);
+    const [customPkgName, setCustomPkgName] = useState((savedDraft && savedDraft.customPkgName) || defaultPkg.name);
+    const [dealValue, setDealValue] = useState((savedDraft && savedDraft.dealValue) || String(defaultPkg.defaultPrice));
+    const [billingCycle, setBillingCycle] = useState((savedDraft && savedDraft.billingCycle) || defaultPkg.billingCycle);
+    const [paymentStatus, setPaymentStatus] = useState((savedDraft && savedDraft.paymentStatus) || "Đã thanh toán");
+    const [externalLeadId, setExternalLeadId] = useState((savedDraft && savedDraft.externalLeadId) || "");
     const [submitting, setSubmitting] = useState(false);
+    const [draftSavedTime, setDraftSavedTime] = useState("");
 
+    const draftRef = useRef({});
+    draftRef.current = {
+      salonName,
+      ownerName,
+      phone,
+      email,
+      tableCount,
+      address,
+      stateCode,
+      preferredLanguage,
+      googleMapsUrl,
+      salesRep,
+      salesHandoverNotes,
+      selectedPkgId,
+      customPkgName,
+      dealValue,
+      billingCycle,
+      paymentStatus,
+      externalLeadId
+    };
+
+    const clearFormAndDraft = () => {
+      try {
+        localStorage.removeItem(LS_INTAKE_DRAFT_KEY);
+      } catch (_) {}
+      setSalonName("");
+      setOwnerName("");
+      setPhone("");
+      setEmail("");
+      setTableCount("12");
+      setAddress("");
+      setStateCode("");
+      setPreferredLanguage("Tiếng Việt");
+      setGoogleMapsUrl("");
+      setSalesRep("Leon");
+      setSalesHandoverNotes("");
+      setSelectedPkgId(defaultPkg.id);
+      setCustomPkgName(defaultPkg.name);
+      setDealValue(String(defaultPkg.defaultPrice));
+      setBillingCycle(defaultPkg.billingCycle);
+      setPaymentStatus("Đã thanh toán");
+      setExternalLeadId("");
+      setDraftSavedTime("");
+    };
+
+    // Đăng ký vào chu kỳ Auto-Save 10s/lần của hệ thống khi Modal đang mở
     useEffect(() => {
       if (!isOpen) return;
+      const persistDraft = () => {
+        const cur = draftRef.current;
+        const hasAnyInput = Boolean(
+          (cur.salonName && cur.salonName.trim()) ||
+          (cur.ownerName && cur.ownerName.trim()) ||
+          (cur.phone && cur.phone.trim()) ||
+          (cur.salesHandoverNotes && cur.salesHandoverNotes.trim())
+        );
+        if (hasAnyInput) {
+          try {
+            localStorage.setItem(LS_INTAKE_DRAFT_KEY, JSON.stringify(cur));
+            setDraftSavedTime(
+              new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+            );
+          } catch (_) {}
+        }
+      };
+
+      const unreg = DataService.registerDraftAutoSave(persistDraft);
       const onKey = (e) => {
-        if (e.key === "Escape") onClose();
+        if (e.key === "Escape") {
+          persistDraft();
+          onClose();
+        }
       };
       window.addEventListener("keydown", onKey);
-      return () => window.removeEventListener("keydown", onKey);
+      return () => {
+        persistDraft();
+        unreg();
+        window.removeEventListener("keydown", onKey);
+      };
     }, [isOpen, onClose]);
 
     if (!isOpen) return null;
@@ -71,6 +155,8 @@ window.CRMUI.runJSXModule(String.raw`
       liveTrackPreview.trackType,
       liveTrackPreview.hasHardware
     );
+
+    const hasDraftContent = Boolean(salonName || ownerName || phone || salesHandoverNotes);
 
     const handleSubmit = async (e) => {
       e.preventDefault();
@@ -124,6 +210,7 @@ window.CRMUI.runJSXModule(String.raw`
           );
         }
 
+        clearFormAndDraft();
         if (onCreated) onCreated(result.client, result.action);
         onClose();
       } catch (err) {
@@ -142,7 +229,7 @@ window.CRMUI.runJSXModule(String.raw`
           className="modal-pop-in bg-white border border-sky-100 rounded-3xl shadow-2xl w-full max-w-5xl overflow-hidden my-auto"
           onClick={(e) => e.stopPropagation()}
         >
-          <div className="bg-gradient-to-r from-sky-50 via-cyan-50/70 to-indigo-50 px-6 py-4 border-b border-sky-100 flex items-center justify-between">
+          <div className="bg-gradient-to-r from-sky-50 via-cyan-50/70 to-indigo-50 px-6 py-4 border-b border-sky-100 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3.5">
               <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-brand-cobalt to-brand-aqua text-white flex items-center justify-center shadow-md">
                 <Icon name="Sparkles" size={20} />
@@ -153,21 +240,38 @@ window.CRMUI.runJSXModule(String.raw`
                     Tiếp Nhận Deal Mới (Closed Won)
                   </h2>
                   <span className="text-xs font-bold px-3 py-0.5 rounded-full bg-teal-100 text-teal-800 border border-teal-200">
-                    15-Second Intake
+                    Tự lưu nháp 10s/lần
                   </span>
+                  {draftSavedTime && (
+                    <span className="text-[14.5px] font-bold text-emerald-700">
+                      • Đã lưu nháp lúc {draftSavedTime}
+                    </span>
+                  )}
                 </div>
                 <p className="text-xs text-slate-500 font-medium">
-                  Nhập nhanh hoặc để hệ thống tự động kéo đơn chốt từ CRM Sale Cold Call
+                  Nhập khách mới hoặc để hệ thống tự kéo đơn chốt từ CRM Sale Cold Call
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={onClose}
-              className="w-10 h-10 rounded-xl bg-white/80 hover:bg-rose-50 text-slate-500 hover:text-rose-600 border border-slate-200 flex items-center justify-center transition"
-            >
-              <Icon name="X" size={18} />
-            </button>
+
+            <div className="flex items-center gap-2">
+              {hasDraftContent && (
+                <button
+                  type="button"
+                  onClick={clearFormAndDraft}
+                  className="px-3 py-1.5 rounded-xl bg-white hover:bg-rose-50 text-slate-500 hover:text-rose-600 border border-slate-200 text-xs font-bold transition"
+                >
+                  Xóa nháp
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="w-10 h-10 rounded-xl bg-white/80 hover:bg-rose-50 text-slate-500 hover:text-rose-600 border border-slate-200 flex items-center justify-center transition"
+              >
+                <Icon name="X" size={18} />
+              </button>
+            </div>
           </div>
 
           <form onSubmit={handleSubmit} className="p-6 max-h-[84vh] overflow-y-auto space-y-5">
@@ -482,7 +586,7 @@ window.CRMUI.runJSXModule(String.raw`
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
               <div className="text-xs text-slate-500 font-medium">
-                Đơn mới đổ vào <strong>Cột 1: Chờ Kích Hoạt</strong> và tự động đồng bộ ngược sang CRM Sale.
+                Đơn mới đổ vào <strong>Cột 1: Chờ Kích Hoạt</strong> • Hệ thống tự lưu 10 giây/lần.
               </div>
               <div className="flex items-center gap-2.5">
                 <button
@@ -490,7 +594,7 @@ window.CRMUI.runJSXModule(String.raw`
                   onClick={onClose}
                   className="px-4 py-2.5 rounded-xl text-sm font-bold text-slate-600 hover:bg-slate-100 transition"
                 >
-                  Hủy
+                  Đóng (Giữ nháp)
                 </button>
                 <button
                   type="submit"
@@ -511,15 +615,16 @@ window.CRMUI.runJSXModule(String.raw`
   // ========================================================================
   // 2. MODAL ĐỒNG BỘ ONLINE 2 CHIỀU VỚI COLD CALL CRM & IMPORT / EXPORT
   // ========================================================================
-  function DataBridgeModal({ isOpen, onClose, initialTab = "bridge", onSimulateWebhook, onSyncColdCallNow, showToast }) {
+  function DataBridgeModal({ isOpen, onClose, initialTab = "bridge", onSyncColdCallNow, showToast }) {
     const [tab, setTab] = useState(initialTab);
     const [onlyClosedWon, setOnlyClosedWon] = useState(true);
     const [duplicateStrategy, setDuplicateStrategy] = useState("merge");
     const [importSummary, setImportSummary] = useState(null);
-    const [confirmReset, setConfirmReset] = useState(false);
+    const [confirmClearAll, setConfirmClearAll] = useState(false);
     const fileInputRef = useRef(null);
 
     const bridgeState = DataService.getBridgeStatus();
+    const autoSaveInfo = DataService.getAutoSaveState();
     const [firebaseDbUrl, setFirebaseDbUrl] = useState(bridgeState.config.firebaseDbUrl || "");
     const [firebaseRoom, setFirebaseRoom] = useState(bridgeState.config.firebaseRoom || "nailflow-7445-main");
     const [autoBroadcast, setAutoBroadcast] = useState(
@@ -538,7 +643,7 @@ window.CRMUI.runJSXModule(String.raw`
         setAutoReverse(latest.config.autoReverseSyncToSale !== false);
         setTab(initialTab || "bridge");
         setImportSummary(null);
-        setConfirmReset(false);
+        setConfirmClearAll(false);
       }
     }, [isOpen, initialTab]);
 
@@ -597,6 +702,13 @@ window.CRMUI.runJSXModule(String.raw`
 
     const shareUrl = DataService.getShareableOnlineUrl();
     const coldCallUrl = DataService.getColdCallAppUrl();
+    const lastSavedClock = autoSaveInfo.lastAutoSavedAt
+      ? new Date(autoSaveInfo.lastAutoSavedAt).toLocaleTimeString("vi-VN", {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit"
+        })
+      : "—";
 
     return (
       <div
@@ -614,10 +726,10 @@ window.CRMUI.runJSXModule(String.raw`
               </div>
               <div>
                 <h2 className="text-lg font-extrabold text-slate-900">
-                  Đồng Bộ Online 2 Chiều &amp; Quản Lý Dữ Liệu
+                  Đồng Bộ Online 2 Chiều &amp; Sao Lưu Tự Động
                 </h2>
                 <p className="text-xs text-slate-500 font-medium">
-                  Liên kết trực tiếp với Simple CRM Sale Cold Call — Không nhập lặp lại bất kỳ thông tin nào
+                  Auto-Save 10 giây/lần • Đồng bộ trực tiếp với Simple CRM Sale Cold Call
                 </p>
               </div>
             </div>
@@ -660,7 +772,6 @@ window.CRMUI.runJSXModule(String.raw`
           <div className="p-6 max-h-[78vh] overflow-y-auto">
             {tab === "bridge" ? (
               <div className="space-y-5">
-                {/* Khối 1: Tóm tắt luồng tự động 2 chiều xóa bỏ nhập liệu lặp lại */}
                 <div className="bg-gradient-to-r from-teal-50/80 to-sky-50/80 border border-teal-200 rounded-2xl p-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-sm font-extrabold text-teal-950 flex items-center gap-2">
@@ -704,7 +815,6 @@ window.CRMUI.runJSXModule(String.raw`
                   </div>
                 </div>
 
-                {/* Khối 2: Link Online GitHub Pages & Chia sẻ cho Team < 5 người */}
                 <div className="bg-sky-50/60 border border-sky-200 rounded-2xl p-4 space-y-2.5">
                   <div className="text-xs font-extrabold uppercase tracking-wider text-sky-800 flex items-center gap-1.5">
                     <Icon name="Share2" size={14} /> Đường Link Online Chia Sẻ Cho Team (GitHub Pages)
@@ -729,7 +839,6 @@ window.CRMUI.runJSXModule(String.raw`
                   </div>
                 </div>
 
-                {/* Khối 3: Phòng Cloud Firebase Realtime dùng chung với Cold Call CRM */}
                 <form onSubmit={handleSaveBridge} className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs font-extrabold uppercase tracking-wider text-slate-700">
@@ -801,16 +910,10 @@ window.CRMUI.runJSXModule(String.raw`
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSimulateWebhook();
-                        onClose();
-                      }}
-                      className="px-3.5 py-2 rounded-xl bg-white hover:bg-teal-50 text-teal-800 border border-teal-300 text-xs font-extrabold flex items-center gap-1.5"
-                    >
-                      <Icon name="Webhook" size={13} /> Giả lập nhận 1 đơn Webhook mẫu
-                    </button>
+                    <div className="text-xs text-emerald-700 font-bold flex items-center gap-1.5">
+                      <Icon name="CheckCircle2" size={14} />
+                      <span>Tự động lưu 10 giây/lần đang hoạt động (Lưu gần nhất: {lastSavedClock})</span>
+                    </div>
 
                     <div className="flex items-center gap-2">
                       {bridgeState.config.firebaseDbUrl && (
@@ -923,6 +1026,10 @@ window.CRMUI.runJSXModule(String.raw`
                     <button
                       type="button"
                       onClick={() => {
+                        if (DataService.getClients().length === 0) {
+                          showToast("Bảng hiện chưa có hồ sơ nào để xuất!", "warning");
+                          return;
+                        }
                         DataService.exportToJSON();
                         showToast("📤 Đã tải xuống bản sao lưu JSON đầy đủ!", "success");
                       }}
@@ -935,6 +1042,10 @@ window.CRMUI.runJSXModule(String.raw`
                     <button
                       type="button"
                       onClick={() => {
+                        if (DataService.getClients().length === 0) {
+                          showToast("Bảng hiện chưa có hồ sơ nào để xuất!", "warning");
+                          return;
+                        }
                         DataService.exportToCSV();
                         showToast("📊 Đã xuất file Excel .CSV chuẩn tiếng Việt!", "success");
                       }}
@@ -946,40 +1057,41 @@ window.CRMUI.runJSXModule(String.raw`
                   </div>
                 </div>
 
+                {/* Quản trị làm sạch bảng dữ liệu */}
                 <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="text-xs font-extrabold text-slate-700">
-                      Dữ liệu mẫu kiểm thử (9 tiệm Nail thực tế tại Mỹ)
+                      Làm sạch bảng vận hành
                     </div>
                     <div className="text-[14.5px] text-slate-500">
-                      Khôi phục lại trạng thái 9 tiệm mẫu ban đầu (gồm đơn Fast-Track, Full-Track POS, cảnh báo cam &amp; đỏ).
+                      Xóa toàn bộ các thẻ khách hàng hiện có trên bảng (hãy xuất Backup JSON trước khi xóa nếu cần lưu trữ).
                     </div>
                   </div>
-                  {!confirmReset ? (
+                  {!confirmClearAll ? (
                     <button
                       type="button"
-                      onClick={() => setConfirmReset(true)}
+                      onClick={() => setConfirmClearAll(true)}
                       className="px-4 py-2 rounded-xl text-xs font-bold bg-white hover:bg-rose-50 text-slate-600 hover:text-rose-600 border border-slate-200 transition"
                     >
-                      🔄 Khôi phục 9 tiệm mẫu
+                      🗑️ Xóa sạch toàn bộ dữ liệu
                     </button>
                   ) : (
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
                         onClick={async () => {
-                          await DataService.resetToSeedData();
-                          setConfirmReset(false);
-                          showToast("✨ Đã khôi phục 9 tiệm Nail mẫu ban đầu!", "success");
+                          await DataService.clearAllClients();
+                          setConfirmClearAll(false);
+                          showToast("🗑️ Đã xóa sạch toàn bộ dữ liệu trên bảng!", "info");
                           onClose();
                         }}
                         className="px-4 py-2 rounded-xl text-xs font-extrabold bg-rose-600 text-white hover:bg-rose-700"
                       >
-                        Xác nhận Reset
+                        Xác nhận Xóa hết
                       </button>
                       <button
                         type="button"
-                        onClick={() => setConfirmReset(false)}
+                        onClick={() => setConfirmClearAll(false)}
                         className="px-3 py-2 rounded-xl text-xs font-bold text-slate-500"
                       >
                         Hủy

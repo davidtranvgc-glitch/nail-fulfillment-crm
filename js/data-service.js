@@ -1,9 +1,8 @@
 // ==========================================================================
-// Simple CRM — 2-Way Realtime Data Service & Multi-Layer Sync Engine
-// Đồng bộ 2 chiều tự động với Simple CRM Cold Call (Loại bỏ 100% nhập liệu lặp lại):
-//   Lớp 1: Same-Origin IndexedDB ("NailSalesCRM_Online_v1") + LocalStorage + BroadcastChannel (GitHub Pages)
-//   Lớp 2: Firebase Realtime Database WebSocket (< 150ms đa máy tính Online 24/7, chung phòng nailflow_rooms)
-//   Lớp 3: Localhost Cross-Port (8895 <-> 8896) & Cloudflare Relay Server
+// Simple CRM — 2-Way Realtime Data Service & 10-Second Auto-Save Engine
+// - Đã gỡ bỏ hoàn toàn dữ liệu mẫu (Khởi chạy sạch 100% cho dữ liệu thật)
+// - Tự động lưu định kỳ 10 giây/lần (IndexedDB + LocalStorage + Server/Cloud + BeforeUnload)
+// - Đồng bộ 2 chiều tự động với Simple CRM Sale Cold Call
 // ==========================================================================
 
 (function () {
@@ -14,26 +13,37 @@
   const IDB_VERSION = 1;
   const STORE_CLIENTS = "clients";
 
-  // Kho IndexedDB & LocalStorage dùng chung với Simple CRM Cold Call trên cùng tên miền (GitHub Pages)
   const COLDCALL_IDB_NAMES = ["NailSalesCRM_Online_v1", "NailSalesCRM_Online_v2"];
   const LS_MIRROR_KEY = "simple_crm_fulfillment_clients_v1";
   const LS_BRIDGE_CFG_KEY = "simple_crm_fulfillment_bridge_cfg_v1";
-  const LS_WEBHOOK_IDX_KEY = "simple_crm_mock_webhook_cursor_v1";
+  const LS_DEMO_PURGED_FLAG = "simple_crm_purged_demo_seeds_v2";
+  const LS_LAST_AUTOSAVE_KEY = "simple_crm_last_autosave_at_v1";
 
-  // Khóa dùng chung 100% với Simple CRM Cold Call để tự nhận cấu hình phòng Online
+  // Khóa dùng chung với Simple CRM Cold Call
   const LS_SHARED_CLOUD_URL = "nailflow_cloud_db_url";
   const LS_SHARED_CLOUD_ROOM = "nailflow_cloud_room";
   const LS_WON_OUTBOX_KEY = "simple_crm_won_outbox_v1";
   const LS_FULFILLMENT_STATUS_MAP = "simple_crm_fulfillment_status_map_v1";
 
+  const AUTOSAVE_INTERVAL_MS = 10000; // Tự động lưu mỗi 10 giây/lần
+
   let dbPromise = null;
   let memoryClients = [];
   const subscribers = new Set();
+  const draftFlushCallbacks = new Set(); // Cho phép Drawer / Modal đăng ký hàm tự lưu bản nháp mỗi 10s
+
   let syncChannel = null;
   let bridgeChannel = null;
   let localServerAvailable = false;
   let coldCallLocalAvailable = false;
   let lastServerRevision = 0;
+
+  // Trạng thái Auto-Save 10s/lần
+  let autoSaveTimer = null;
+  let isAutoSaving = false;
+  let hasUnsavedChanges = false;
+  let lastAutoSavedAt = localStorage.getItem(LS_LAST_AUTOSAVE_KEY) || new Date().toISOString();
+  let autoSaveCount = 0;
 
   // Firebase Realtime Database instances
   let fbApp = null;
@@ -43,6 +53,21 @@
   let isApplyingRemote = false;
 
   let bridgeConfig = loadBridgeConfig();
+
+  function isLegacySeedClient(c) {
+    if (!c) return false;
+    const id = String(c.id || "");
+    const ext = String(c.external_lead_id || "");
+    if (id.startsWith("client_seed_")) return true;
+    if (ext.startsWith("CC-WEBHOOK-")) return true;
+    const seedExtIds = new Set([
+      "CC-WON-1041", "CC-WON-1035", "CC-WON-1049",
+      "CC-WON-1028", "CC-WON-1022", "CC-WON-0912",
+      "CC-WON-0804", "CC-WON-0988", "CC-WON-0945"
+    ]);
+    if (seedExtIds.has(ext)) return true;
+    return false;
+  }
 
   function parseCloudParamsFromUrl() {
     try {
@@ -117,7 +142,6 @@
     return bridgeConfig;
   }
 
-  // Tạo link Online thông minh sang CRM Sale Cold Call (giữ nguyên tham số ?cloud & ?room)
   function getColdCallAppUrl(leadId) {
     let base = "http://127.0.0.1:8895/";
     const host = window.location.hostname || "";
@@ -176,6 +200,7 @@
   }
 
   async function readAllFromStorage() {
+    // Ưu tiên đọc từ IndexedDB (tôn trọng cả mảng rỗng [] khi chưa có dữ liệu hoặc đã xóa sạch)
     try {
       const db = await openIndexedDB();
       const rows = await new Promise((resolve, reject) => {
@@ -185,19 +210,35 @@
         req.onsuccess = () => resolve(req.result || []);
         req.onerror = () => reject(req.error);
       });
-      if (Array.isArray(rows) && rows.length > 0) {
-        return rows;
+      if (Array.isArray(rows)) {
+        if (rows.length > 0) return rows;
+        // Kiểm tra xem LocalStorage có bản sao không
+        const mirrorRaw = localStorage.getItem(LS_MIRROR_KEY);
+        if (mirrorRaw !== null) {
+          const parsedMirror = JSON.parse(mirrorRaw);
+          if (Array.isArray(parsedMirror)) return parsedMirror;
+        }
+        return [];
       }
     } catch (_) {}
 
     try {
       const mirror = localStorage.getItem(LS_MIRROR_KEY);
-      if (mirror) {
+      if (mirror !== null) {
         const parsed = JSON.parse(mirror);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed)) return parsed;
       }
     } catch (_) {}
-    return null;
+    return [];
+  }
+
+  function stampAutoSaveNow() {
+    lastAutoSavedAt = new Date().toISOString();
+    autoSaveCount += 1;
+    hasUnsavedChanges = false;
+    try {
+      localStorage.setItem(LS_LAST_AUTOSAVE_KEY, lastAutoSavedAt);
+    } catch (_) {}
   }
 
   async function writeAllToStorage(clientsList, skipBroadcast = false) {
@@ -221,6 +262,7 @@
     } catch (_) {}
 
     publishReverseStatusMapToSharedStorage(clientsList);
+    stampAutoSaveNow();
 
     if (!skipBroadcast) {
       broadcastSyncEvent({ type: "clients_replaced" });
@@ -256,6 +298,7 @@
     } catch (_) {}
 
     publishReverseStatusMapToSharedStorage(memoryClients);
+    stampAutoSaveNow();
 
     if (!skipBroadcast) {
       broadcastSyncEvent({ type: "client_upserted", clientId: client.id });
@@ -266,9 +309,114 @@
   }
 
   // ==========================================================================
+  // BỘ TỰ ĐỘNG LƯU ĐỊNH KỲ 10 GIÂY / LẦN (10-SECOND AUTO-SAVE ENGINE)
+  // - Tự lưu mọi bản nháp đang gõ dở trên Drawer / Modal
+  // - Ghi bền vững toàn bộ trạng thái xuống IndexedDB + LocalStorage + Server/Cloud
+  // - Tự lưu khẩn cấp khi chuyển tab hoặc đóng trình duyệt (beforeunload)
+  // ==========================================================================
+  function registerDraftAutoSave(fn) {
+    draftFlushCallbacks.add(fn);
+    return () => draftFlushCallbacks.delete(fn);
+  }
+
+  function markDirty() {
+    hasUnsavedChanges = true;
+  }
+
+  async function runAutoSaveNow(reason = "interval_10s") {
+    if (isAutoSaving) return getAutoSaveState();
+    isAutoSaving = true;
+    notifySubscribers({ type: "autosave_started", reason });
+
+    try {
+      // 1. Gọi toàn bộ callback lưu nháp đang mở trên UI (Drawer / Form)
+      for (const flushFn of draftFlushCallbacks) {
+        try {
+          await flushFn(reason);
+        } catch (_) {}
+      }
+
+      // 2. Ghi bền vững toàn bộ danh sách khách hàng xuống IndexedDB & LocalStorage Mirror
+      try {
+        localStorage.setItem(LS_MIRROR_KEY, JSON.stringify(memoryClients));
+      } catch (_) {}
+
+      try {
+        const db = await openIndexedDB();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_CLIENTS, "readwrite");
+          const store = tx.objectStore(STORE_CLIENTS);
+          store.clear();
+          for (const c of memoryClients) {
+            store.put(c);
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      } catch (_) {}
+
+      // 3. Đồng bộ bản chụp sang Local Server / Firebase & cập nhật trạng thái ngược về CRM Sale
+      publishReverseStatusMapToSharedStorage(memoryClients);
+      if (localServerAvailable) {
+        await pushToLocalServerIfActive(memoryClients);
+      }
+      if (fbAttached && fbRoomRef && !isApplyingRemote) {
+        await pushAllClientsToFirebase(memoryClients);
+      }
+
+      // 4. Quét nhẹ xem có đơn Closed Won mới từ CRM Sale chưa kéo sang không
+      await syncClosedWonFromColdCall({ silent: true });
+
+      stampAutoSaveNow();
+    } finally {
+      isAutoSaving = false;
+      notifySubscribers({
+        type: "autosave_completed",
+        reason,
+        savedAt: lastAutoSavedAt,
+        count: autoSaveCount
+      });
+    }
+    return getAutoSaveState();
+  }
+
+  function startAutoSaveLoop() {
+    if (autoSaveTimer) clearInterval(autoSaveTimer);
+    autoSaveTimer = setInterval(() => {
+      runAutoSaveNow("interval_10s");
+    }, AUTOSAVE_INTERVAL_MS);
+
+    // Lưu tức thì khi người dùng ẩn tab hoặc đóng trình duyệt
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        try {
+          for (const flushFn of draftFlushCallbacks) flushFn("visibility_hidden");
+          localStorage.setItem(LS_MIRROR_KEY, JSON.stringify(memoryClients));
+          stampAutoSaveNow();
+        } catch (_) {}
+      }
+    });
+
+    window.addEventListener("beforeunload", () => {
+      try {
+        for (const flushFn of draftFlushCallbacks) flushFn("before_unload");
+        localStorage.setItem(LS_MIRROR_KEY, JSON.stringify(memoryClients));
+      } catch (_) {}
+    });
+  }
+
+  function getAutoSaveState() {
+    return {
+      intervalSeconds: AUTOSAVE_INTERVAL_MS / 1000,
+      isAutoSaving,
+      hasUnsavedChanges,
+      lastAutoSavedAt,
+      autoSaveCount
+    };
+  }
+
+  // ==========================================================================
   // ĐỒNG BỘ NGƯỢC (REVERSE SYNC): CRM VẬN HÀNH -> CRM SALE COLD CALL
-  // Giúp Sale thấy ngay tiến độ triển khai, trạng thái thanh toán, vận đơn POS,
-  // số sao Google Maps & giá trị hợp đồng mới sau khi Upsell mà KHÔNG cần hỏi lại!
   // ==========================================================================
   function buildReverseSnapshot(client) {
     const sig = computeClientSignals(client);
@@ -324,7 +472,6 @@
     if (!bridgeConfig.autoReverseSyncToSale || isApplyingRemote) return;
     const snap = buildReverseSnapshot(client);
 
-    // 1. Bắn qua BroadcastChannel tức thì (< 5ms) cho tab Cold Call cùng trình duyệt
     if (bridgeChannel) {
       try {
         bridgeChannel.postMessage({
@@ -334,10 +481,8 @@
       } catch (_) {}
     }
 
-    // 2. Cập nhật trực tiếp vào IndexedDB của Cold Call CRM nếu chạy chung Origin (GitHub Pages)
     updateSameOriginColdCallIDB(snap).catch(() => {});
 
-    // 3. Nếu đang kết nối Firebase Room chung -> ghi thẳng trường fulfillment vào leads/<external_lead_id>
     if (fbAttached && fbRoomRef && client.external_lead_id && !client.external_lead_id.startsWith("CC-")) {
       try {
         await fbRoomRef.child("leads").child(client.external_lead_id).update({
@@ -352,22 +497,15 @@
       } catch (_) {}
     }
 
-    // 4. Nếu máy local đang mở Cold Call CRM ở cổng 8895 hoặc qua cổng HTTPS Relay -> đồng bộ ngược sang 8895
-    if (client.external_lead_id) {
-      const targets = [
-        (bridgeConfig.coldCallLocalUrl || "http://127.0.0.1:8895").replace(/\/+$/, ""),
-        (localStorage.getItem("simplecrm_mail_relay_url") || "").trim().replace(/\/+$/, "")
-      ].filter(Boolean);
-      for (const baseUrl of Array.from(new Set(targets))) {
-        try {
-          await fetch(baseUrl + "/api/fulfillment-reverse", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(snap)
-          });
-          break;
-        } catch (_) {}
-      }
+    if (coldCallLocalAvailable && client.external_lead_id) {
+      try {
+        const base8895 = (bridgeConfig.coldCallLocalUrl || "http://127.0.0.1:8895").replace(/\/+$/, "");
+        await fetch(base8895 + "/api/fulfillment-reverse", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(snap)
+        });
+      } catch (_) {}
     }
   }
 
@@ -434,11 +572,9 @@
   }
 
   // ==========================================================================
-  // ĐỒNG BỘ XUÔI (FORWARD SYNC): TỰ ĐỘNG KÉO ĐƠN CLOSED WON TỪ CRM SALE COLD CALL
-  // Không cần xuất/nhập file thủ công!
+  // ĐỒNG BỘ XUÔI: KÉO ĐƠN CLOSED WON TỪ CRM SALE COLD CALL
   // ==========================================================================
   function convertColdCallLeadToPayload(lead) {
-    // Tự động trích xuất thông tin bàn giao phong phú từ lịch sử cuộc gọi & Quick Tags của Sale
     const tagsText = Array.isArray(lead.tags) && lead.tags.length > 0
       ? "Đặc điểm khách: " + lead.tags.join(", ") + "."
       : "";
@@ -478,7 +614,6 @@
     const silent = Boolean(options.silent);
     const collectedWonLeads = new Map();
 
-    // Nguồn 1: LocalStorage Outbox dùng chung trên cùng trình duyệt
     try {
       const rawOutbox = localStorage.getItem(LS_WON_OUTBOX_KEY);
       if (rawOutbox) {
@@ -493,7 +628,6 @@
       }
     } catch (_) {}
 
-    // Nguồn 2: Đọc trực tiếp IndexedDB("NailSalesCRM_Online_v1") trên cùng Origin (VD: davidtranvgc-glitch.github.io)
     if (window.indexedDB) {
       for (const dbName of COLDCALL_IDB_NAMES) {
         try {
@@ -532,51 +666,28 @@
       }
     }
 
-    // Nguồn 3: Máy chủ Cold Call Localhost cổng 8895 hoặc Cổng HTTPS Tunnel Trực Tuyến (đồng bộ cả đơn chốt từ máy bạn khác!)
-    const serverCandidates = [
-      (bridgeConfig.coldCallLocalUrl || "http://127.0.0.1:8895").replace(/\/+$/, ""),
-      (localStorage.getItem("simplecrm_mail_relay_url") || "").trim().replace(/\/+$/, "")
-    ];
     try {
-      const ghRes = await fetch("https://api.github.com/repos/davidtranvgc-glitch/nailflow-crm/contents/live-relay.json", { cache: "no-store" });
-      if (ghRes.ok) {
-        const ghMeta = await ghRes.json();
-        if (ghMeta && ghMeta.content) {
-          const dec = JSON.parse(atob(String(ghMeta.content).replace(/\s/g, "")));
-          if (dec && dec.relayUrl) {
-            const cleanRelay = dec.relayUrl.trim().replace(/\/+$/, "");
-            serverCandidates.push(cleanRelay);
-            try { localStorage.setItem("simplecrm_mail_relay_url", cleanRelay); } catch (_) {}
+      const base8895 = (bridgeConfig.coldCallLocalUrl || "http://127.0.0.1:8895").replace(/\/+$/, "");
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const t = ctrl ? setTimeout(() => ctrl.abort(), 1800) : null;
+      const res = await fetch(base8895 + "/api/online-sync?since=0", {
+        cache: "no-store",
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (t) clearTimeout(t);
+      if (res.ok) {
+        coldCallLocalAvailable = true;
+        const data = await res.json();
+        const leadsObj = (data && data.leads) || {};
+        for (const k of Object.keys(leadsObj)) {
+          const l = leadsObj[k];
+          if (l && l.status === "won" && !l.isDemo) {
+            collectedWonLeads.set(l.id || k, l);
           }
         }
       }
     } catch (_) {}
 
-    for (const srvBase of Array.from(new Set(serverCandidates.filter((u) => /^https?:\/\//i.test(u))))) {
-      try {
-        const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-        const t = ctrl ? setTimeout(() => ctrl.abort(), 2500) : null;
-        const res = await fetch(srvBase + "/api/online-sync?since=0", {
-          cache: "no-store",
-          signal: ctrl ? ctrl.signal : undefined
-        });
-        if (t) clearTimeout(t);
-        if (res.ok) {
-          if (srvBase.includes("127.0.0.1")) coldCallLocalAvailable = true;
-          const data = await res.json();
-          const leadsObj = (data && data.leads) || {};
-          for (const k of Object.keys(leadsObj)) {
-            const l = leadsObj[k];
-            if (l && l.status === "won" && !l.isDemo) {
-              collectedWonLeads.set(l.id || k, l);
-            }
-          }
-          break;
-        }
-      } catch (_) {}
-    }
-
-    // Nguồn 4: Phòng Firebase Cloud chung (nailflow_rooms/<room>/leads)
     if (bridgeConfig.firebaseDbUrl) {
       try {
         const fbBase =
@@ -603,6 +714,7 @@
     let merged = 0;
 
     for (const rawLead of collectedWonLeads.values()) {
+      if (isLegacySeedClient(rawLead)) continue;
       const payload = rawLead.packageName && rawLead.salesHandoverNotes
         ? rawLead
         : convertColdCallLeadToPayload(rawLead);
@@ -622,7 +734,6 @@
         });
         if (r.action === "created") created++;
       } else if (!silent) {
-        // Khi người dùng chủ động bấm nút Đồng bộ, cập nhật thêm email/ghi chú mới nếu bên Sale vừa bổ sung
         const r = await receiveClosedDeal(payload, {
           source: "broadcast_bridge",
           duplicateStrategy: "merge",
@@ -649,7 +760,6 @@
 
   // ==========================================================================
   // FIREBASE REALTIME DATABASE WEBSOCKET (< 150ms MULTI-USER ONLINE SYNC)
-  // Dùng chung phòng nailflow_rooms/<room> với Simple CRM Cold Call
   // ==========================================================================
   function detachFirebaseRealtimeRoom() {
     if (fbRoomRef && fbAttached) {
@@ -675,19 +785,19 @@
       fbDb = fbApp.database();
       fbRoomRef = fbDb.ref("nailflow_rooms/" + room);
 
-      // 1. Đồng bộ đa người dùng thời gian thực cho toàn bộ thẻ Kanban Vận Hành
       const clientsRef = fbRoomRef.child("fulfillment_clients");
       clientsRef.on("value", async (snap) => {
         const val = snap.val();
         if (!val) {
-          // Phòng mới chưa có thẻ vận hành -> đẩy dữ liệu hiện tại lên phòng
-          pushAllClientsToFirebase(memoryClients);
+          if (memoryClients.length > 0) {
+            pushAllClientsToFirebase(memoryClients);
+          }
           return;
         }
-        const remoteList = Object.values(val).filter((x) => x && x.id).map(sanitizeClientRecord);
-        if (remoteList.length === 0) return;
+        const remoteList = Object.values(val)
+          .filter((x) => x && x.id && !isLegacySeedClient(x))
+          .map(sanitizeClientRecord);
 
-        // Hợp nhất thông minh theo lastUpdatedAt mới nhất
         const localMap = new Map(memoryClients.map((c) => [c.id, c]));
         let changed = false;
 
@@ -708,7 +818,6 @@
         }
       });
 
-      // 2. Tự động đón khách vừa chuyển sang "won" bên Simple CRM Cold Call theo thời gian thực!
       const activeLeadsQuery = fbRoomRef.child("leads").orderByChild("updatedAt").startAt("2000-01-01");
       const handleRemoteLead = async (snap) => {
         const lead = snap.val();
@@ -762,13 +871,12 @@
       syncChannel = new BroadcastChannel("simple_crm_fulfillment_sync_v1");
       syncChannel.onmessage = async () => {
         const latest = await readAllFromStorage();
-        if (latest) {
+        if (Array.isArray(latest)) {
           memoryClients = latest;
           notifySubscribers({ type: "cross_tab_sync" });
         }
       };
 
-      // Cầu nối trực tiếp 2 chiều với Simple CRM Cold Call trên cùng trình duyệt
       bridgeChannel = new BroadcastChannel("simple_crm_bridge_v1");
       bridgeChannel.onmessage = async (event) => {
         if (!bridgeConfig.autoAcceptColdCallBroadcast) return;
@@ -789,7 +897,6 @@
       };
     }
 
-    // Lắng nghe sự kiện storage khi tab Cold Call ghi đơn mới vào LS_WON_OUTBOX_KEY
     window.addEventListener("storage", (e) => {
       if (e.key === LS_WON_OUTBOX_KEY && bridgeConfig.autoAcceptColdCallBroadcast) {
         syncClosedWonFromColdCall({ silent: true });
@@ -811,7 +918,9 @@
       connectFirebaseRealtimeRoom();
     }
 
-    // Tự động quét đồng bộ đơn Closed Won từ Cold Call ngay khi mở app & khi quay lại tab
+    // Khởi động bộ Auto-Save định kỳ 10 giây/lần
+    startAutoSaveLoop();
+
     setTimeout(() => syncClosedWonFromColdCall({ silent: true }), 450);
     window.addEventListener("focus", () => {
       syncClosedWonFromColdCall({ silent: true });
@@ -834,7 +943,6 @@
       localServerAvailable = false;
     }
 
-    // Kiểm tra xem cổng 8895 (Cold Call CRM local) có đang chạy không
     try {
       const base8895 = (bridgeConfig.coldCallLocalUrl || "http://127.0.0.1:8895").replace(/\/+$/, "");
       const r8895 = await fetch(base8895 + "/api/ping", { cache: "no-store" });
@@ -1097,7 +1205,6 @@
 
     const sourceLabelMap = {
       manual_intake: "Nhập nhanh 15s",
-      webhook_coldcall: "Webhook App Cold Call",
       http_webhook: "HTTP Webhook Cold Call",
       broadcast_bridge: "Đồng bộ tự động từ CRM Sale",
       postmessage_bridge: "Bridge App Cold Call",
@@ -1313,32 +1420,6 @@
     return { action: "created", client: newRecord };
   }
 
-  async function simulateColdCallWebhook() {
-    const pool = Catalog.MOCK_COLD_CALL_WEBHOOKS;
-    let cursor = 0;
-    try {
-      cursor = Number(localStorage.getItem(LS_WEBHOOK_IDX_KEY)) || 0;
-    } catch (_) {}
-
-    const template = pool[cursor % pool.length];
-    const round = Math.floor(cursor / pool.length);
-
-    try {
-      localStorage.setItem(LS_WEBHOOK_IDX_KEY, String(cursor + 1));
-    } catch (_) {}
-
-    let mockPayload = { ...template };
-    if (round > 0) {
-      const baseDigits = Catalog.normalizeUSPhone(template.phone);
-      const variedLast2 = String((Number(baseDigits.slice(-2)) + round * 7) % 100).padStart(2, "0");
-      mockPayload.phone = baseDigits.slice(0, 8) + variedLast2;
-      mockPayload.external_lead_id = template.external_lead_id + "-R" + (round + 1);
-      mockPayload.salonName = template.salonName + " #" + (round + 1);
-    }
-
-    return receiveClosedDeal(mockPayload, { source: "webhook_coldcall" });
-  }
-
   // -------------------- CÁC THAO TÁC NGHIỆP VỤ KANBAN & DRAWER --------------------
   async function updateClient(clientId, patchOrUpdater, logEntry = null) {
     const existing = memoryClients.find((c) => c.id === clientId);
@@ -1490,14 +1571,16 @@
     notifySubscribers({ type: "client_deleted", clientId });
   }
 
-  async function resetToSeedData() {
-    const seeds = Catalog.buildInitialSeedClients().map(sanitizeClientRecord);
-    try {
-      localStorage.setItem(LS_WEBHOOK_IDX_KEY, "0");
-    } catch (_) {}
-    await writeAllToStorage(seeds);
-    notifySubscribers({ type: "seed_reset" });
-    return seeds;
+  async function clearAllClients() {
+    memoryClients = [];
+    if (fbAttached && fbRoomRef) {
+      try {
+        await fbRoomRef.child("fulfillment_clients").remove();
+      } catch (_) {}
+    }
+    await writeAllToStorage([]);
+    notifySubscribers({ type: "all_cleared" });
+    return [];
   }
 
   // -------------------- IMPORT / EXPORT JSON & CSV --------------------
@@ -1717,14 +1800,21 @@
 
   async function init() {
     let existing = await readAllFromStorage();
-    if (!existing || existing.length === 0) {
-      existing = Catalog.buildInitialSeedClients().map(sanitizeClientRecord);
-      await writeAllToStorage(existing, true);
+    let cleaned = Array.isArray(existing) ? existing.map(sanitizeClientRecord) : [];
+
+    // Tự động dọn sạch toàn bộ 9 tiệm dữ liệu mẫu cũ (nếu còn lưu trong trình duyệt từ phiên trước)
+    const hadDemoSeeds = cleaned.some(isLegacySeedClient);
+    if (hadDemoSeeds || !localStorage.getItem(LS_DEMO_PURGED_FLAG)) {
+      cleaned = cleaned.filter((c) => !isLegacySeedClient(c));
+      try {
+        localStorage.setItem(LS_DEMO_PURGED_FLAG, "1");
+      } catch (_) {}
+      await writeAllToStorage(cleaned, false);
     } else {
-      existing = existing.map(sanitizeClientRecord);
-      memoryClients = existing;
-      publishReverseStatusMapToSharedStorage(existing);
+      memoryClients = cleaned;
+      publishReverseStatusMapToSharedStorage(cleaned);
     }
+
     setupRealtimeChannels();
     notifySubscribers({ type: "initialized" });
     return memoryClients;
@@ -1756,19 +1846,23 @@
     getClients,
     computeClientSignals,
     receiveClosedDeal,
-    simulateColdCallWebhook,
     syncClosedWonFromColdCall,
     updateClient,
     moveClientStage,
     renewOrUpsellClient,
     deleteClient,
-    resetToSeedData,
+    clearAllClients,
     importFromText,
     exportToJSON,
     exportToCSV,
     getBridgeStatus,
     saveBridgeConfig,
     getColdCallAppUrl,
-    getShareableOnlineUrl
+    getShareableOnlineUrl,
+    // Auto-Save 10s API
+    runAutoSaveNow,
+    getAutoSaveState,
+    registerDraftAutoSave,
+    markDirty
   };
 })();
