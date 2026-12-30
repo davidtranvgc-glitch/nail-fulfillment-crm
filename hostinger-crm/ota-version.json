@@ -1,5 +1,5 @@
 {
-    "buildId":  "20261231-015841",
-    "updatedAt":  "2026-12-31T01:58:41.3034249+07:00",
-    "notes":  "CRM Sale Cold Call: Khôi phục giao diện cũ gần nhất (giữ trọn vẹn toàn bộ tính năng mới \u0026 dữ liệu khách hàng)"
+    "buildId":  "20261231-031358",
+    "updatedAt":  "2026-12-31T03:13:59.2353268+07:00",
+    "notes":  "CRM Sale Cold Call: Chuyển thanh task sang cột dọc bên trái \u0026 ẩn hiển thị Đồng bộ / Auto-save / Leon / Đầu gọi trên Header (giữ 100% tính năng chạy ngầm)"
 }
