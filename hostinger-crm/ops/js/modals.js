@@ -181,14 +181,15 @@ window.CRMUI.runJSXModule(String.raw`
         );
 
         try { localStorage.removeItem(LS_INTAKE_DRAFT_KEY); } catch (_) {}
+        const createdSalonName = (res && res.client && res.client.salonName) || form.salonName.trim();
         setForm(buildBlankForm());
         showToast(
-          res.action === "merged"
+          res && res.action === "merged"
             ? "🔄 Đã gộp thông tin vào hồ sơ tiệm có sẵn (chống trùng SĐT/Mã Lead)!"
-            : "🎉 Đã tiếp nhận tiệm " + res.client.salonName + " vào Cột 1 (Chờ Kích Hoạt)!",
+            : "🎉 Đã tiếp nhận tiệm " + createdSalonName + " vào Cột 1 (Chờ Kích Hoạt)!",
           "success"
         );
-        if (onCreated && res.client) onCreated(res.client);
+        if (onCreated && res && res.client) onCreated(res.client);
         onClose();
       } catch (err) {
         showToast("Lỗi tạo hồ sơ: " + (err.message || err), "error");

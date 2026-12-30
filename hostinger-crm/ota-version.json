@@ -1,5 +1,5 @@
 {
-    "buildId":  "20261230-212511",
-    "updatedAt":  "2026-12-30T21:25:12.2250281+07:00",
-    "notes":  "Fix bảng Chốt Đơn khung ngang rộng 1260px \u0026 xóa triệt để tự động nạp data mẫu ở cả CRM Sale và CRM Nội Bộ"
+    "buildId":  "20261230-222607",
+    "updatedAt":  "2026-12-30T22:26:07.6534075+07:00",
+    "notes":  "Bổ sung Kho Mẫu Tin Nhắn Song Ngữ Việt/Anh (Feature 4) \u0026 Bảng Báo Cáo Doanh Thu Gia Hạn, LTV \u0026 Tỷ Lệ Giữ Chân (Feature 5)"
 }

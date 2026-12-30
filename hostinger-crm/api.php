@@ -1137,6 +1137,30 @@ if ($action === 'fulfillment_reverse' && $_SERVER['REQUEST_METHOD'] === 'POST') 
     exit;
 }
 
+if ($action === 'message_templates') {
+    $tplFile = $dataDir . DIRECTORY_SEPARATOR . 'message-templates.json';
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $in = json_decode((string)file_get_contents('php://input'), true);
+        if (is_array($in) && isset($in['templates']) && is_array($in['templates'])) {
+            @file_put_contents($tplFile, json_encode([
+                'updatedAt' => gmdate('c'),
+                'templates' => $in['templates']
+            ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+        }
+        echo json_encode(['ok' => true], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $list = [];
+    if (file_exists($tplFile)) {
+        $dec = json_decode((string)@file_get_contents($tplFile), true);
+        if (is_array($dec) && isset($dec['templates']) && is_array($dec['templates'])) {
+            $list = $dec['templates'];
+        }
+    }
+    echo json_encode(['ok' => true, 'templates' => $list], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 if ($action === 'media') {
     $defMedia = [
         'folders' => [

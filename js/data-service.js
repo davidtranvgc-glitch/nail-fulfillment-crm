@@ -895,6 +895,7 @@
       );
 
       await syncWithOnlineServer(true);
+      pullMessageTemplatesFromServer();
       startOnlinePollingLoop();
       return activeServerBase;
     }
@@ -1532,7 +1533,8 @@
     if (!payload || typeof payload !== "object") {
       throw new Error("Payload tiếp nhận không hợp lệ.");
     }
-    if (isOldV1DemoRecord(payload)) {
+    const sourceKey = options.source || "manual_intake";
+    if (sourceKey !== "manual_intake" && isOldV1DemoRecord(payload)) {
       return { action: "skipped", client: null };
     }
 
@@ -1544,7 +1546,6 @@
       postmessage_bridge: "Bridge App Cold Call",
       import_file: "Import File dữ liệu"
     };
-    const sourceKey = options.source || "manual_intake";
     const sourceLabel = sourceLabelMap[sourceKey] || "Cổng tiếp nhận";
     const duplicateStrategy = options.duplicateStrategy || "merge";
     const silent = Boolean(options.silent);
@@ -2535,6 +2536,475 @@
     };
   }
 
+  // ==========================================================================
+  // QUẢN LÝ KHO MẪU TIN NHẮN SONG NGỮ & BÁO CÁO GIA HẠN / TỶ LỆ GIỮ CHÂN
+  // ==========================================================================
+  const LS_CUSTOM_TEMPLATES_KEY = "simple_crm_msg_templates_v1";
+
+  function loadStoredCustomTemplates() {
+    try {
+      const raw = localStorage.getItem(LS_CUSTOM_TEMPLATES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  let customTemplatesCache = loadStoredCustomTemplates();
+
+  function getMessageTemplates() {
+    const defaults = Catalog.DEFAULT_MESSAGE_TEMPLATES || [];
+    if (!Array.isArray(customTemplatesCache) || customTemplatesCache.length === 0) {
+      return defaults.map((t) => ({ ...t }));
+    }
+    const map = new Map();
+    for (const d of defaults) map.set(d.id, { ...d });
+    for (const c of customTemplatesCache) {
+      if (!c || !c.id) continue;
+      if (c._deleted) {
+        map.delete(c.id);
+      } else {
+        map.set(c.id, { ...(map.get(c.id) || {}), ...c });
+      }
+    }
+    return Array.from(map.values());
+  }
+
+  async function pullMessageTemplatesFromServer() {
+    if (!hasActiveServer || activeApiType !== "php") return getMessageTemplates();
+    try {
+      const url = activeServerBase
+        ? activeServerBase + "/api.php?action=message_templates"
+        : "api.php?action=message_templates";
+      const res = await fetch(url, { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok && Array.isArray(data.templates) && data.templates.length > 0) {
+          customTemplatesCache = data.templates;
+          try {
+            localStorage.setItem(LS_CUSTOM_TEMPLATES_KEY, JSON.stringify(customTemplatesCache));
+          } catch (_) {}
+          notifySubscribers({ type: "templates_synced" });
+        }
+      }
+    } catch (_) {}
+    return getMessageTemplates();
+  }
+
+  async function pushMessageTemplatesToServer() {
+    if (!hasActiveServer || activeApiType !== "php") return;
+    try {
+      const url = activeServerBase
+        ? activeServerBase + "/api.php?action=message_templates"
+        : "api.php?action=message_templates";
+      await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ templates: customTemplatesCache || [] })
+      });
+    } catch (_) {}
+  }
+
+  async function saveMessageTemplate(tplInput) {
+    const id = tplInput.id || "tpl_custom_" + Date.now();
+    const cleanTpl = {
+      id,
+      category: tplInput.category || "marketing_report",
+      title: String(tplInput.title || "Mẫu tin nhắn mới").trim(),
+      tags: Array.isArray(tplInput.tags) && tplInput.tags.length > 0 ? tplInput.tags : ["Tùy chỉnh"],
+      vi: String(tplInput.vi || "").trim(),
+      en: String(tplInput.en || "").trim(),
+      isCustom: !id.startsWith("tpl_onboard_") && !id.startsWith("tpl_pos_") && !id.startsWith("tpl_mkt_") && !id.startsWith("tpl_sup_") && !id.startsWith("tpl_renew_") && !id.startsWith("tpl_upsell_"),
+      updatedAt: new Date().toISOString()
+    };
+
+    const currentList = Array.isArray(customTemplatesCache) ? [...customTemplatesCache] : [];
+    const idx = currentList.findIndex((x) => x && x.id === id);
+    if (idx >= 0) currentList[idx] = cleanTpl;
+    else currentList.unshift(cleanTpl);
+
+    customTemplatesCache = currentList;
+    try {
+      localStorage.setItem(LS_CUSTOM_TEMPLATES_KEY, JSON.stringify(customTemplatesCache));
+    } catch (_) {}
+    await pushMessageTemplatesToServer();
+    notifySubscribers({ type: "template_saved", templateId: id });
+    return getMessageTemplates();
+  }
+
+  async function deleteMessageTemplate(templateId) {
+    const currentList = Array.isArray(customTemplatesCache) ? [...customTemplatesCache] : [];
+    const isBuiltIn = (Catalog.DEFAULT_MESSAGE_TEMPLATES || []).some((d) => d.id === templateId);
+    let nextList;
+    if (isBuiltIn) {
+      const idx = currentList.findIndex((x) => x && x.id === templateId);
+      const tombstone = { id: templateId, _deleted: true, updatedAt: new Date().toISOString() };
+      if (idx >= 0) {
+        currentList[idx] = tombstone;
+        nextList = currentList;
+      } else {
+        nextList = [...currentList, tombstone];
+      }
+    } else {
+      nextList = currentList.filter((x) => x && x.id !== templateId);
+    }
+    customTemplatesCache = nextList;
+    try {
+      localStorage.setItem(LS_CUSTOM_TEMPLATES_KEY, JSON.stringify(customTemplatesCache));
+    } catch (_) {}
+    await pushMessageTemplatesToServer();
+    notifySubscribers({ type: "template_deleted", templateId });
+    return getMessageTemplates();
+  }
+
+  async function resetDefaultMessageTemplates() {
+    customTemplatesCache = [];
+    try {
+      localStorage.removeItem(LS_CUSTOM_TEMPLATES_KEY);
+    } catch (_) {}
+    await pushMessageTemplatesToServer();
+    notifySubscribers({ type: "templates_reset" });
+    return getMessageTemplates();
+  }
+
+  // Tính toán toàn bộ số liệu Báo Cáo Doanh Thu Gia Hạn & Tỷ Lệ Giữ Chân (Retention Dashboard)
+  function computeRetentionAnalytics(periodKey = "all") {
+    const now = new Date();
+    const nowMs = now.getTime();
+    let startBoundMs = 0;
+    let endBoundMs = Infinity;
+
+    if (periodKey === "this_month") {
+      startBoundMs = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+    } else if (periodKey === "last_month") {
+      startBoundMs = new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime();
+      endBoundMs = new Date(now.getFullYear(), now.getMonth(), 1).getTime() - 1;
+    } else if (periodKey === "90d") {
+      startBoundMs = nowMs - 90 * Catalog.DAY_MS;
+    } else if (periodKey === "this_year") {
+      startBoundMs = new Date(now.getFullYear(), 0, 1).getTime();
+    }
+
+    const inPeriod = (iso) => {
+      if (periodKey === "all") return true;
+      if (!iso) return false;
+      const ms = Date.parse(iso);
+      if (Number.isNaN(ms)) return false;
+      return ms >= startBoundMs && ms <= endBoundMs;
+    };
+
+    let totalClients = memoryClients.length;
+    let activeCount = 0;
+    let onboardingSetupCount = 0;
+    let pausedChurnedCount = 0;
+    let multiCycleClientsCount = 0;
+
+    let totalLtvAllTime = 0;
+    let activeMrrOrContractSum = 0;
+    let upcoming30dRenewalPipeline = 0;
+    let upcoming30dCount = 0;
+
+    let renewalRevenueInPeriod = 0;
+    let upsellRevenueInPeriod = 0;
+    let newIntakeRevenueInPeriod = 0;
+    let renewalTransactionsCount = 0;
+
+    let healthGreen = 0;
+    let healthYellow = 0;
+    let healthRed = 0;
+
+    let totalTicketsInPeriod = 0;
+    let resolvedTicketsInPeriod = 0;
+    let urgentOpenNow = 0;
+    let resolutionHoursSum = 0;
+    let resolutionSampleCount = 0;
+
+    // Thống kê theo gói
+    const trackBuckets = {
+      fast_track: { label: "⚡ Gói lẻ Fast-Track (Reviews / Thiết kế)", count: 0, revenue: 0 },
+      mkt_recurring: { label: "📈 Gói Marketing Định kỳ (3 - 6 tháng)", count: 0, revenue: 0 },
+      pos_combo: { label: "🖥️ Gói Combo Marketing + Hệ thống POS", count: 0, revenue: 0 }
+    };
+
+    // Biểu đồ 6 tháng gần nhất
+    const monthBuckets = [];
+    const monthMap = new Map();
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const ym = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+      const label = "T" + (d.getMonth() + 1) + "/" + String(d.getFullYear()).slice(-2);
+      const obj = { ym, label, newRevenue: 0, renewalUpsellRevenue: 0, renewalCount: 0 };
+      monthBuckets.push(obj);
+      monthMap.set(ym, obj);
+    }
+
+    const toYm = (iso) => {
+      if (!iso) return "";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return "";
+      return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+    };
+
+    const renewalEvents = [];
+    const staffStatsMap = new Map();
+    const ensureStaff = (name) => {
+      const clean = String(name || "Team").trim() || "Team";
+      if (!staffStatsMap.has(clean)) {
+        staffStatsMap.set(clean, {
+          name: clean,
+          renewalsCount: 0,
+          renewalRevenue: 0,
+          ticketsResolved: 0,
+          marketingActivities: 0
+        });
+      }
+      return staffStatsMap.get(clean);
+    };
+
+    for (const c of memoryClients) {
+      const sig = computeClientSignals(c, nowMs);
+      const hist = Array.isArray(c.subscriptionHistory) ? c.subscriptionHistory : [];
+      const ltv = Math.max(Number(c.lifetimeValue) || 0, Number(c.dealValue) || 0);
+      totalLtvAllTime += ltv;
+
+      if (c.stage === "active") {
+        activeCount++;
+        activeMrrOrContractSum += Number(c.dealValue) || 0;
+      } else if (c.stage === "onboarding" || c.stage === "setup") {
+        onboardingSetupCount++;
+      } else if (c.stage === "paused") {
+        pausedChurnedCount++;
+      }
+
+      if (c.stage !== "paused") {
+        if (sig.effectiveHealth === "red") healthRed++;
+        else if (sig.effectiveHealth === "yellow") healthYellow++;
+        else healthGreen++;
+      }
+
+      if (sig.isExpiring30) {
+        upcoming30dCount++;
+        upcoming30dRenewalPipeline += Number(c.dealValue) || 0;
+      }
+
+      // Phân nhóm gói
+      if (c.hasHardware) {
+        trackBuckets.pos_combo.count++;
+        trackBuckets.pos_combo.revenue += ltv;
+      } else if (c.trackType === "fast_track") {
+        trackBuckets.fast_track.count++;
+        trackBuckets.fast_track.revenue += ltv;
+      } else {
+        trackBuckets.mkt_recurring.count++;
+        trackBuckets.mkt_recurring.revenue += ltv;
+      }
+
+      // Nếu khách đã từng Gia hạn / Upsell (hist.length > 0):
+      // Kỳ đầu tiên là hist[hist.length - 1], còn kỳ hiện tại (c.dealValue) chính là lần Gia hạn / Upsell mới nhất!
+      if (hist.length > 0) {
+        multiCycleClientsCount++;
+
+        // Các giao dịch tái ký: mỗi phần tử h[i] có renewedAt là thời điểm khách đóng tiền lên kỳ kế tiếp!
+        const sortedChrono = [...hist].sort((a, b) =>
+          String(a.startDate || a.renewedAt || "").localeCompare(String(b.startDate || b.renewedAt || ""))
+        );
+
+        // Kỳ gốc lúc mới chốt từ Sale:
+        const firstCycle = sortedChrono[0];
+        if (inPeriod(firstCycle.startDate || c.createdAt)) {
+          newIntakeRevenueInPeriod += Number(firstCycle.dealValue) || 0;
+        }
+        const firstYm = toYm(firstCycle.startDate || c.createdAt);
+        if (monthMap.has(firstYm)) {
+          monthMap.get(firstYm).newRevenue += Number(firstCycle.dealValue) || 0;
+        }
+
+        // Các lần chuyển kỳ (từ kỳ 1 -> kỳ 2, ..., và từ kỳ cuối trong hist -> kỳ hiện tại c)
+        for (let idx = 0; idx < sortedChrono.length; idx++) {
+          const prevCycle = sortedChrono[idx];
+          const nextCycle =
+            idx + 1 < sortedChrono.length
+              ? sortedChrono[idx + 1]
+              : {
+                  packageName: c.packageName,
+                  billingCycle: c.billingCycle,
+                  dealValue: c.dealValue,
+                  startDate: c.startDate
+                };
+          const eventAt = prevCycle.renewedAt || nextCycle.startDate || c.lastUpdatedAt;
+          const amount = Number(nextCycle.dealValue) || 0;
+          const isUpsell =
+            amount > (Number(prevCycle.dealValue) || 0) ||
+            /nâng cấp|upsell/i.test(String(prevCycle.note || ""));
+          const actorName = prevCycle.actor || "AM";
+
+          const ym = toYm(eventAt);
+          if (monthMap.has(ym)) {
+            monthMap.get(ym).renewalUpsellRevenue += amount;
+            monthMap.get(ym).renewalCount += 1;
+          }
+
+          if (inPeriod(eventAt)) {
+            renewalTransactionsCount += 1;
+            if (isUpsell) upsellRevenueInPeriod += amount;
+            else renewalRevenueInPeriod += amount;
+
+            const st = ensureStaff(actorName);
+            st.renewalsCount += 1;
+            st.renewalRevenue += amount;
+
+            renewalEvents.push({
+              id: prevCycle.id + "_ev",
+              clientId: c.id,
+              salonName: c.salonName,
+              ownerName: c.ownerName,
+              stateCode: c.stateCode,
+              at: eventAt,
+              type: isUpsell ? "upsell" : "renew",
+              cycleNumber: idx + 2,
+              prevPackage: prevCycle.packageName,
+              newPackage: nextCycle.packageName,
+              billingCycle: nextCycle.billingCycle,
+              amount,
+              actor: actorName,
+              note: prevCycle.note || ""
+            });
+          }
+        }
+      } else {
+        // Khách kỳ 1 mới nhận từ Sale
+        if (inPeriod(c.createdAt || c.startDate)) {
+          newIntakeRevenueInPeriod += Number(c.dealValue) || 0;
+        }
+        const ym = toYm(c.createdAt || c.startDate);
+        if (monthMap.has(ym)) {
+          monthMap.get(ym).newRevenue += Number(c.dealValue) || 0;
+        }
+      }
+
+      // Thống kê Customer Support SLA
+      for (const tk of c.supportTickets || []) {
+        if (tk.status !== "resolved" && tk.priority === "urgent") {
+          urgentOpenNow++;
+        }
+        if (inPeriod(tk.createdAt || tk.updatedAt)) {
+          totalTicketsInPeriod++;
+          if (tk.status === "resolved") {
+            resolvedTicketsInPeriod++;
+            ensureStaff(tk.assignee || "Support").ticketsResolved += 1;
+            if (tk.createdAt && tk.resolvedAt) {
+              const diffH = Math.max(0.1, (Date.parse(tk.resolvedAt) - Date.parse(tk.createdAt)) / 3600000);
+              if (!Number.isNaN(diffH) && diffH < 720) {
+                resolutionHoursSum += diffH;
+                resolutionSampleCount++;
+              }
+            }
+          }
+        }
+      }
+
+      // Thống kê hoạt động Marketing
+      for (const ml of c.marketingLogs || []) {
+        if (inPeriod(ml.at)) {
+          ensureStaff(ml.actor || "Marketing").marketingActivities += 1;
+        }
+      }
+    }
+
+    // Tỷ lệ Giữ chân (Retention Rate) = Số tiệm Active / (Số tiệm Active + Số tiệm Ngừng/Tạm dừng)
+    const retentionDenominator = activeCount + pausedChurnedCount;
+    const retentionRatePct =
+      retentionDenominator > 0 ? Math.round((activeCount / retentionDenominator) * 1000) / 10 : 100;
+    const churnRatePct =
+      retentionDenominator > 0 ? Math.round((pausedChurnedCount / retentionDenominator) * 1000) / 10 : 0;
+    const repeatCycleRatePct =
+      totalClients > 0 ? Math.round((multiCycleClientsCount / totalClients) * 1000) / 10 : 0;
+
+    const avgLtv = totalClients > 0 ? Math.round(totalLtvAllTime / totalClients) : 0;
+    const avgResolutionHours =
+      resolutionSampleCount > 0 ? Math.round((resolutionHoursSum / resolutionSampleCount) * 10) / 10 : 0;
+    const supportResolutionRatePct =
+      totalTicketsInPeriod > 0 ? Math.round((resolvedTicketsInPeriod / totalTicketsInPeriod) * 100) : 100;
+
+    renewalEvents.sort((a, b) => String(b.at || "").localeCompare(String(a.at || "")));
+    const staffLeaderboard = Array.from(staffStatsMap.values()).sort(
+      (a, b) => b.renewalRevenue - a.renewalRevenue || b.ticketsResolved - a.ticketsResolved || b.marketingActivities - a.marketingActivities
+    );
+
+    return {
+      periodKey,
+      totalClients,
+      activeCount,
+      onboardingSetupCount,
+      pausedChurnedCount,
+      multiCycleClientsCount,
+      retentionRatePct,
+      churnRatePct,
+      repeatCycleRatePct,
+      totalLtvAllTime,
+      avgLtv,
+      activeMrrOrContractSum,
+      upcoming30dCount,
+      upcoming30dRenewalPipeline,
+      newIntakeRevenueInPeriod,
+      renewalRevenueInPeriod,
+      upsellRevenueInPeriod,
+      totalExpansionRevenueInPeriod: renewalRevenueInPeriod + upsellRevenueInPeriod,
+      renewalTransactionsCount,
+      healthGreen,
+      healthYellow,
+      healthRed,
+      totalTicketsInPeriod,
+      resolvedTicketsInPeriod,
+      supportResolutionRatePct,
+      avgResolutionHours,
+      urgentOpenNow,
+      trackBuckets: Object.values(trackBuckets),
+      monthBuckets,
+      renewalEvents,
+      staffLeaderboard
+    };
+  }
+
+  function exportRetentionReportCSV(periodKey = "all") {
+    const stats = computeRetentionAnalytics(periodKey);
+    const lines = [];
+    lines.push("CHỈ SỐ TỔNG HỢP HẬU MÃI & GIA HẠN,GIÁ TRỊ");
+    lines.push('"Tổng số tiệm trong hệ thống",' + stats.totalClients);
+    lines.push('"Số tiệm đang Active",' + stats.activeCount);
+    lines.push('"Số tiệm Tạm dừng / Ngừng DV",' + stats.pausedChurnedCount);
+    lines.push('"Tỷ lệ Giữ chân khách hàng (Retention Rate %)","' + stats.retentionRatePct + '%"');
+    lines.push('"Tỷ lệ Khách tái ký từ Kỳ 2+ (%)","' + stats.repeatCycleRatePct + '%"');
+    lines.push('"Doanh thu Gia hạn & Upsell trong kỳ ($)",' + stats.totalExpansionRevenueInPeriod);
+    lines.push('"  - Trong đó Doanh thu Gia hạn ($)",' + stats.renewalRevenueInPeriod);
+    lines.push('"  - Trong đó Doanh thu Upsell ($)",' + stats.upsellRevenueInPeriod);
+    lines.push('"Tổng giá trị vòng đời tích lũy LTV ($)",' + stats.totalLtvAllTime);
+    lines.push('"Dự kiến doanh thu đáo hạn 30 ngày tới ($)",' + stats.upcoming30dRenewalPipeline);
+    lines.push('"Tỷ lệ giải quyết phiếu Support (%)","' + stats.supportResolutionRatePct + '%"');
+    lines.push("");
+    lines.push("CHI TIẾT GIAO DỊCH GIA HẠN & UPSELL");
+    lines.push("Ngày thực hiện,Tên tiệm Nail,Tiểu bang,Loại giao dịch,Kỳ thứ,Gói mới,Chu kỳ,Số tiền ($),AM phụ trách,Ghi chú");
+    for (const ev of stats.renewalEvents) {
+      const row = [
+        ev.at ? new Date(ev.at).toLocaleDateString("vi-VN") : "",
+        ev.salonName,
+        ev.stateCode,
+        ev.type === "upsell" ? "Nâng cấp (Upsell)" : "Tái ký (Gia hạn)",
+        "Kỳ #" + ev.cycleNumber,
+        ev.newPackage,
+        ev.billingCycle,
+        ev.amount,
+        ev.actor,
+        ev.note
+      ];
+      lines.push(row.map((v) => '"' + String(v !== undefined ? v : "").replace(/"/g, '""') + '"').join(","));
+    }
+    const blob = new Blob(["\uFEFF" + lines.join("\r\n")], { type: "text/csv;charset=utf-8;" });
+    triggerDownload(blob, "SimpleCRM_BaoCao_GiaHan_Retention_" + new Date().toISOString().slice(0, 10) + ".csv");
+  }
+
   window.FulfillmentDataService = {
     init,
     subscribe,
@@ -2565,6 +3035,13 @@
     importFromText,
     exportToJSON,
     exportToCSV,
+    getMessageTemplates,
+    pullMessageTemplatesFromServer,
+    saveMessageTemplate,
+    deleteMessageTemplate,
+    resetDefaultMessageTemplates,
+    computeRetentionAnalytics,
+    exportRetentionReportCSV,
     getBridgeStatus,
     saveBridgeConfig,
     getColdCallAppUrl,

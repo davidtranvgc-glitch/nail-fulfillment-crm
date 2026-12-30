@@ -335,6 +335,180 @@
     return list;
   }
 
+  // ==========================================================================
+  // KHO 10 MẪU TIN NHẮN CHĂM SÓC NHANH SONG NGỮ VIỆT / ANH (TỰ ĐIỀN THÔNG TIN TIỆM)
+  // ==========================================================================
+  const TEMPLATE_CATEGORIES = [
+    { id: "all", label: "Tất cả mẫu" },
+    { id: "onboarding", label: "1. Onboarding & Thu Hồ Sơ" },
+    { id: "pos_shipping", label: "2. Vận Đơn POS & Kỹ Thuật" },
+    { id: "marketing_report", label: "3. Báo Cáo & Duyệt Marketing" },
+    { id: "renewal_upsell", label: "4. Nhắc Gia Hạn & Upsell" },
+    { id: "support_review", label: "5. Xử Lý Review 1★ & Support" }
+  ];
+
+  const DEFAULT_MESSAGE_TEMPLATES = [
+    {
+      id: "tpl_onboard_welcome",
+      category: "onboarding",
+      title: "Chào mừng khách mới & Xin ảnh Menu + Quyền Google Maps",
+      tags: ["Setup", "Zalo/SMS"],
+      vi: "Dạ chào {{ownerName}}, em từ đội ngũ Triển khai Simple Marketing US ạ! Cảm ơn anh/chị đã tin tưởng đăng ký gói \"{{packageName}}\" cho tiệm {{salonName}}.\nĐể team em bắt tay cài đặt ngay hôm nay, anh/chị gửi giúp em:\n1️⃣ Hình chụp Bảng giá Menu hiện tại & 5-10 ảnh không gian/mẫu móng đẹp của tiệm.\n2️⃣ Chấp nhận lời mời cấp quyền Quản trị Google Maps (Google Business) tụi em vừa gửi qua email nhé ạ!\nLink điền thông tin nhanh (nếu cần): {{onboardingFormUrl}}",
+      en: "Hi {{ownerName}}, welcome to Simple Marketing US! Thank you for choosing the \"{{packageName}}\" package for {{salonName}}.\nTo get your setup started right away today, could you please share:\n1️⃣ Photos of your current Service Menu & 5-10 salon/nail art photos.\n2️⃣ Accept the Google Business Profile manager invite sent to your email.\nQuick onboarding form (optional): {{onboardingFormUrl}}\nThank you — we're excited to grow with you!"
+    },
+    {
+      id: "tpl_onboard_gbp_guide",
+      category: "onboarding",
+      title: "Hướng dẫn chủ tiệm bấm chấp nhận quyền Google Business 30 giây",
+      tags: ["Setup", "Google Maps"],
+      vi: "Dạ {{ownerName}} ơi, để cấp quyền Google Maps cho tiệm {{salonName}} chỉ mất 30 giây thôi ạ:\n• Bước 1: Anh/chị mở hộp thư Gmail quản lý Google Maps của tiệm.\n• Bước 2: Tìm email từ Google Business Profile có dòng nút màu xanh \"Accept / Chấp nhận\".\n• Bước 3: Bấm xác nhận là xong (Anh/chị vẫn giữ quyền Chủ sở hữu cao nhất 100%). Khi nào bấm xong nhắn em kiểm tra liền nha!",
+      en: "Hi {{ownerName}}, granting manager access to {{salonName}}'s Google Business Profile only takes 30 seconds:\n• Step 1: Open the Gmail account linked to your salon's Google Maps.\n• Step 2: Open the email from Google Business Profile and tap the blue \"Accept\" button.\n• Step 3: Confirm — you remain 100% the Primary Owner. Let us know once accepted so we can begin optimizing right away!"
+    },
+    {
+      id: "tpl_pos_tracking",
+      category: "pos_shipping",
+      title: "Báo Mã Vận Đơn (Tracking) kiện hàng Máy POS & Hẹn giờ cài đặt",
+      tags: ["POS", "Tracking"],
+      vi: "Dạ chào {{ownerName}}, bộ thiết bị hệ thống POS cho tiệm {{salonName}} đã được kỹ thuật bên em cài sẵn Menu và gửi đi rồi ạ!\n📦 Trạng thái: {{shippingStatus}}\n🚚 Mã vận đơn (Tracking Number): {{trackingNumber}}\nKhi kiện hàng giao tới tiệm, anh/chị nhắn em khung giờ tiệm vắng khách để kỹ thuật gọi Video Call hướng dẫn lễ tân cắm dây & in thử bill trong 15 phút là chạy mượt luôn ạ!",
+      en: "Hi {{ownerName}}, great news! Your pre-configured POS hardware kit for {{salonName}} has shipped!\n📦 Status: {{shippingStatus}}\n🚚 Tracking Number: {{trackingNumber}}\nOnce the package arrives at your salon, please text us a quiet time window so our tech specialist can hop on a 15-minute video call to help your front desk plug it in and run a test receipt!"
+    },
+    {
+      id: "tpl_pos_training",
+      category: "pos_shipping",
+      title: "Nhắc lịch gọi Video Call hướng dẫn quẹt thẻ Merchant & Chia turn thợ",
+      tags: ["POS", "Training"],
+      vi: "Dạ chào {{ownerName}}, kỹ thuật bên em đã sẵn sàng hỗ trợ kết nối máy POS & cổng quẹt thẻ cho tiệm {{salonName}} hôm nay ạ. Anh/chị chuẩn bị sẵn giúp em mật khẩu Wi-Fi tại quầy lễ tân nhé, khi nào anh/chị ở tiệm nhá máy em gọi hướng dẫn chi tiết cách tính tip & chia lương thợ luôn ạ!",
+      en: "Hi {{ownerName}}, our technical specialist is ready for {{salonName}}'s live POS & card terminal walkthrough today! Please have your front-desk Wi-Fi password handy — text us whenever you're at the counter and we'll call right over to cover checkout, tips, and technician commission splits."
+    },
+    {
+      id: "tpl_mkt_approval",
+      category: "marketing_report",
+      title: "Gửi duyệt mẫu Thiết kế Poster / Video TV Signage / SMS Khuyến mãi lễ Mỹ",
+      tags: ["Marketing", "Duyệt bài"],
+      vi: "Dạ chào {{ownerName}}, team Marketing gửi anh/chị mẫu thiết kế & nội dung chương trình ưu đãi mới cho tiệm {{salonName}} ạ.\nAnh/chị xem qua màu sắc và mức giá ưu đãi trên hình đã đúng ý mình chưa nhé. Nếu cần chỉnh giá món nào anh/chị nhắn em sửa liền, còn ưng ý rồi thì nhắn \"OK\" để em cho lên lịch chạy luôn ạ!",
+      en: "Hi {{ownerName}}, our Marketing team just prepared the new promo design & campaign copy for {{salonName}}!\nPlease take a quick look at the pricing and offer details. Let us know if you'd like any tweaks, or reply \"OK\" and we'll publish & schedule it right away!"
+    },
+    {
+      id: "tpl_mkt_biweekly_report",
+      category: "marketing_report",
+      title: "Báo cáo kết quả Tăng trưởng Google Maps định kỳ (2 tuần/lần)",
+      tags: ["AM", "Báo cáo"],
+      vi: "Dạ chào {{ownerName}}, em gửi anh/chị báo cáo kết quả tăng trưởng của tiệm {{salonName}} (Gói {{packageName}}):\n⭐ Điểm sao Google Maps: {{baselineRating}}★ → {{currentRating}}★\n📈 Tổng lượng đánh giá: {{currentReviews}} reviews (+{{reviewsGain}} đánh giá 5★ mới)\n🔗 Link Maps tiệm: {{googleMapsUrl}}\nTuần tới tiệm mình có muốn đẩy mạnh dịch vụ nào (Pedicure, Gel-X, Dip...) hay đổi ưu đãi mới không để team em tối ưu tiếp ạ?",
+      en: "Hi {{ownerName}}, here is your latest growth snapshot for {{salonName}} ({{packageName}}):\n⭐ Google Maps Rating: {{baselineRating}}★ → {{currentRating}}★\n📈 Total Google Reviews: {{currentReviews}} reviews (+{{reviewsGain}} new 5★ reviews!)\n🔗 Maps Profile: {{googleMapsUrl}}\nWould you like to spotlight any special services or seasonal promos next week? Just reply here and we'll update everything for you!"
+    },
+    {
+      id: "tpl_sup_1star_reply",
+      category: "support_review",
+      title: "Mẫu phản hồi Review 1-2 sao lịch sự chuẩn Mỹ trên Google Maps",
+      tags: ["Support", "Xử lý khủng hoảng"],
+      vi: "Dạ {{ownerName}} ơi, em soạn sẵn đoạn phản hồi tiếng Anh chuyên nghiệp, khéo léo để dán lên Google Maps trả lời đánh giá không tốt vừa rồi (giúp khách Mỹ khác đọc vào thấy tiệm {{salonName}} rất cầu thị và uy tín):\n\n\"Thank you for sharing your feedback with {{salonName}}. Providing clean, relaxing, and high-quality nail care is always our top priority, and we are truly sorry your recent visit fell short of expectations. Please reach out to our manager directly at the salon so we can personally look into this and make things right for you.\"",
+      en: "Thank you for sharing your feedback with {{salonName}}. Providing clean, relaxing, and top-quality nail care is always our highest priority, and we are sorry to hear your experience did not meet our usual standards. Please contact our salon manager directly so we can personally review what happened and make it right for you."
+    },
+    {
+      id: "tpl_sup_resolved",
+      category: "support_review",
+      title: "Thông báo đã xử lý xong yêu cầu kỹ thuật / đổi giá Menu cho tiệm",
+      tags: ["Support", "Hoàn tất"],
+      vi: "Dạ chào {{ownerName}}, yêu cầu hỗ trợ kỹ thuật / cập nhật thông tin của tiệm {{salonName}} đã được bên em xử lý hoàn tất 100% rồi ạ! Anh/chị kiểm tra lại giúp em xem đã mượt hết chưa nhé. Bất cứ lúc nào tại tiệm cần hỗ trợ gấp cứ nhắn tin hoặc gọi bên em liền ạ!",
+      en: "Hi {{ownerName}}, the update / technical support request for {{salonName}} has been 100% completed and verified! Please take a quick look on your end when you have a moment, and reach out anytime if your team needs anything else."
+    },
+    {
+      id: "tpl_renew_14d",
+      category: "renewal_upsell",
+      title: "Nhắc lịch gia hạn gói trước 14 ngày (Giữ mạch SEO & Review không gián đoạn)",
+      tags: ["AM", "Gia hạn"],
+      vi: "Dạ chào {{ownerName}}, em nhắn báo nhẹ là gói \"{{packageName}}\" của tiệm {{salonName}} sẽ đến kỳ hết hạn vào ngày {{expiryDate}} (còn khoảng {{daysLeft}} ngày nữa ạ).\nThời gian qua chỉ số Google Maps của tiệm đã lên mức {{currentRating}}★ ({{currentReviews}} reviews) rất đẹp. Để giữ nhịp hiển thị Top tìm kiếm khu vực không bị đứt quãng, em gửi anh/chị ưu đãi tái ký kỳ tiếp theo nhé ạ!",
+      en: "Hi {{ownerName}}, friendly heads-up that {{salonName}}'s \"{{packageName}}\" plan is coming up for renewal on {{expiryDate}} (in {{daysLeft}} days).\nYour Google Maps profile has grown nicely to {{currentRating}}★ ({{currentReviews}} total reviews)! To keep your local search ranking and momentum running without interruption, let me know if you'd like me to send over your loyalty renewal option for the next term!"
+    },
+    {
+      id: "tpl_upsell_combo",
+      category: "renewal_upsell",
+      title: "Đề xuất Upsell từ gói lẻ lên Gói Combo Marketing + Hệ thống POS 6-12 tháng",
+      tags: ["AM", "Upsell"],
+      vi: "Dạ chào {{ownerName}}, gói lẻ vừa rồi của tiệm {{salonName}} đạt hiệu quả tăng trưởng rất tốt ({{currentRating}}★ • {{currentReviews}} reviews)! Hiện bên em đang có chương trình ưu đãi đặc biệt dành riêng cho khách cũ nâng cấp lên Gói Combo Marketing Dài Hạn (6 - 12 tháng) kèm tự động thu SMS khách Check-in để giữ chân khách quay lại đều mỗi tháng và tiết kiệm hơn 30% chi phí. Anh/chị rảnh lúc nào em gửi bảng quyền lợi chi tiết anh/chị tham khảo nha!",
+      en: "Hi {{ownerName}}, {{salonName}} has seen awesome momentum from your recent campaign (now at {{currentRating}}★ with {{currentReviews}} reviews)! Since you're an existing client, you qualify for our loyal-client upgrade discount on our 6- or 12-Month Full Marketing & Automated SMS Check-in System — saving over 30% while keeping clients returning every month. Would you like me to text over the upgrade details?"
+    }
+  ];
+
+  function fmtDateShort(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleDateString("vi-VN", { day: "2-digit", month: "2-digit", year: "numeric" });
+  }
+
+  function interpolateMessageTemplate(rawTemplate, client, sig, lang = "vi") {
+    const text = String(rawTemplate || "");
+    if (!client) {
+      const ph = lang === "en"
+        ? {
+            ownerName: "[Owner Name]",
+            salonName: "[Salon Name]",
+            packageName: "[Package Name]",
+            dealValue: "[$ Amount]",
+            startDate: "[Start Date]",
+            expiryDate: "[Expiry Date]",
+            daysLeft: "14",
+            trackingNumber: "[Tracking #]",
+            shippingStatus: "In Transit",
+            baselineRating: "4.2",
+            currentRating: "4.8",
+            currentReviews: "120",
+            reviewsGain: "35",
+            onboardingFormUrl: "[Onboarding Form Link]",
+            googleMapsUrl: "[Google Maps Link]",
+            websiteUrl: "[Salon Website]"
+          }
+        : {
+            ownerName: "[Tên Chủ Tiệm]",
+            salonName: "[Tên Tiệm Nail]",
+            packageName: "[Tên Gói Dịch Vụ]",
+            dealValue: "[Giá Trị Gói]",
+            startDate: "[Ngày Bắt Đầu]",
+            expiryDate: "[Ngày Hết Hạn]",
+            daysLeft: "14",
+            trackingNumber: "[Mã Vận Đơn POS]",
+            shippingStatus: "Đang vận chuyển",
+            baselineRating: "4.2",
+            currentRating: "4.8",
+            currentReviews: "120",
+            reviewsGain: "35",
+            onboardingFormUrl: "[Link Form Onboarding]",
+            googleMapsUrl: "[Link Google Maps]",
+            websiteUrl: "[Link Website]"
+          };
+      return text.replace(/\{\{(\w+)\}\}/g, (_, k) => (ph[k] !== undefined ? ph[k] : "{{" + k + "}}"));
+    }
+
+    const bRating = (client.metrics && client.metrics.baselineRating) || (client.metrics && client.metrics.currentRating) || "4.5";
+    const cRating = (client.metrics && client.metrics.currentRating) || bRating;
+    const cReviews = (client.metrics && client.metrics.currentReviews) || 0;
+    const gain = sig && typeof sig.reviewsGain === "number"
+      ? sig.reviewsGain
+      : Math.max(0, cReviews - ((client.metrics && client.metrics.baselineReviews) || 0));
+
+    const vars = {
+      ownerName: client.ownerName || (lang === "en" ? "there" : "Anh/Chị"),
+      salonName: client.salonName || (lang === "en" ? "your salon" : "tiệm mình"),
+      packageName: client.packageName || "Marketing Package",
+      dealValue: "$" + (Number(client.dealValue) || 0).toLocaleString("en-US"),
+      startDate: fmtDateShort(client.startDate) || "—",
+      expiryDate: fmtDateShort(client.expiresAt) || "—",
+      daysLeft: sig && sig.daysUntilExpiry !== null ? String(Math.max(0, sig.daysUntilExpiry)) : "14",
+      trackingNumber: (client.vault && client.vault.trackingNumber) || (lang === "en" ? "[Pending Tracking #]" : "[Đang cập nhật mã vận đơn]"),
+      shippingStatus: (client.vault && client.vault.shippingStatus) || "Đang vận chuyển",
+      baselineRating: String(bRating),
+      currentRating: String(cRating),
+      currentReviews: String(cReviews),
+      reviewsGain: String(gain),
+      onboardingFormUrl: (client.vault && client.vault.onboardingFormUrl) || "https://simplemarketingus.com",
+      googleMapsUrl: (client.vault && client.vault.googleMapsUrl) || "Google Maps",
+      websiteUrl: (client.vault && client.vault.websiteUrl) || ""
+    };
+
+    return text.replace(/\{\{(\w+)\}\}/g, (_, k) => (vars[k] !== undefined ? vars[k] : "{{" + k + "}}"));
+  }
+
   // ĐÃ TẮT HOÀN TOÀN 100% TÍNH NĂNG NẠP DATA MẪU / GIẢ LẬP — CHỈ LƯU KHÁCH HÀNG THẬT
   function buildMockColdCallWebhookPayload() {
     return null;
@@ -351,6 +525,9 @@
     SUPPORT_CATEGORIES,
     SHIPPING_STEPS,
     SERVICE_PACKAGES,
+    TEMPLATE_CATEGORIES,
+    DEFAULT_MESSAGE_TEMPLATES,
+    interpolateMessageTemplate,
     normalizeUSPhone,
     formatUSPhone,
     getTimezoneByState,

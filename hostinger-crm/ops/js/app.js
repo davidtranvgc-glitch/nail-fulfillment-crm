@@ -16,7 +16,9 @@ window.CRMUI.runJSXModule(String.raw`
     ClientSlideOverDrawer,
     MarketingWorkspaceView,
     SupportQueueWorkspaceView,
-    AmRadarWorkspaceView
+    AmRadarWorkspaceView,
+    QuickTemplatesModal,
+    RetentionAnalyticsView
   } = window.CRMUI.components;
   const DataService = window.FulfillmentDataService;
 
@@ -218,6 +220,7 @@ window.CRMUI.runJSXModule(String.raw`
     const [drawerState, setDrawerState] = useState({ clientId: null, tab: "vault" });
     const [intakeOpen, setIntakeOpen] = useState(false);
     const [bridgeOpen, setBridgeOpen] = useState(false);
+    const [templatesModal, setTemplatesModal] = useState({ open: false, clientId: "", category: "all" });
 
     const [draggingId, setDraggingId] = useState(null);
     const [dragOverCol, setDragOverCol] = useState(null);
@@ -248,6 +251,14 @@ window.CRMUI.runJSXModule(String.raw`
 
     const openClientDrawer = (clientId, tab = "vault") => {
       setDrawerState({ clientId, tab });
+    };
+
+    const openTemplatesModal = (clientId = "", category = "all") => {
+      setTemplatesModal({
+        open: true,
+        clientId: clientId || "",
+        category: category || "all"
+      });
     };
 
     useEffect(() => {
@@ -309,9 +320,11 @@ window.CRMUI.runJSXModule(String.raw`
       let staleMktCount = 0;
       let atRiskAmCount = 0;
       let sampleSalonsCount = 0;
+      let totalLtv = 0;
 
       for (const { client, sig } of enrichedClients) {
         if (client.isSampleData) sampleSalonsCount++;
+        totalLtv += Number(client.lifetimeValue) || Number(client.dealValue) || 0;
         openSupportTickets += sig.openTicketsCount;
         urgentSupportTickets += sig.urgentOpenCount;
 
@@ -340,7 +353,8 @@ window.CRMUI.runJSXModule(String.raw`
         expiring14Count,
         staleMktCount,
         atRiskAmCount,
-        sampleSalonsCount
+        sampleSalonsCount,
+        totalLtv
       };
     }, [enrichedClients]);
 
@@ -534,6 +548,15 @@ window.CRMUI.runJSXModule(String.raw`
 
                 <button
                   type="button"
+                  onClick={() => openTemplatesModal("", "all")}
+                  className="px-3.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-900 border border-sky-300 text-[13.5px] font-extrabold whitespace-nowrap"
+                  title="Kho mẫu tin nhắn SMS / Zalo song ngữ Việt - Anh cho tiệm Nail"
+                >
+                  💬 Kho Mẫu Tin Nhắn
+                </button>
+
+                <button
+                  type="button"
                   onClick={handleSyncRealDealsNow}
                   className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-300 text-[13.5px] font-extrabold whitespace-nowrap"
                   title="Kéo toàn bộ đơn Closed Won thật từ CRM Sale Cold Call về bảng"
@@ -658,6 +681,11 @@ window.CRMUI.runJSXModule(String.raw`
                     label: "🤝 4. Radar Account Manager",
                     badge: kpiStats.atRiskAmCount > 0 ? kpiStats.atRiskAmCount + " đỏ" : kpiStats.expiring30Count,
                     alert: kpiStats.atRiskAmCount > 0
+                  },
+                  {
+                    id: "analytics",
+                    label: "📊 5. Báo cáo Gia hạn & Giữ chân",
+                    badge: formatUSD(kpiStats.totalLtv)
                   }
                 ].map((v) => {
                   const isCurrent = activeView === v.id;
@@ -985,6 +1013,15 @@ window.CRMUI.runJSXModule(String.raw`
               showToast={showToast}
             />
           )}
+
+          {/* GÓC NHÌN 5: 📊 BÁO CÁO DOANH THU GIA HẠN & TỶ LỆ GIỮ CHÂN */}
+          {activeView === "analytics" && (
+            <RetentionAnalyticsView
+              clients={clients}
+              onOpenDrawer={openClientDrawer}
+              showToast={showToast}
+            />
+          )}
         </main>
 
         {/* NGĂN TRƯỢT CHI TIẾT KHÁCH HÀNG 4 TAB */}
@@ -992,6 +1029,17 @@ window.CRMUI.runJSXModule(String.raw`
           client={activeDrawerClient}
           initialTab={drawerState.tab}
           onClose={() => setDrawerState({ clientId: null, tab: "vault" })}
+          onOpenTemplatesModal={openTemplatesModal}
+          showToast={showToast}
+        />
+
+        {/* KHO MẪU TIN NHẮN NHANH SONG NGỮ VIỆT / ANH */}
+        <QuickTemplatesModal
+          isOpen={templatesModal.open}
+          onClose={() => setTemplatesModal((prev) => ({ ...prev, open: false }))}
+          clients={clients}
+          preselectedClientId={templatesModal.clientId}
+          initialCategory={templatesModal.category}
           showToast={showToast}
         />
 

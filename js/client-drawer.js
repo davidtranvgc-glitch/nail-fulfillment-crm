@@ -20,7 +20,7 @@ window.CRMUI.runJSXModule(String.raw`
   const Catalog = window.FulfillmentCatalog;
   const DataService = window.FulfillmentDataService;
 
-  function ClientSlideOverDrawer({ client, initialTab, onClose, showToast }) {
+  function ClientSlideOverDrawer({ client, initialTab, onClose, onOpenTemplatesModal, showToast }) {
     const [activeTab, setActiveTab] = useState(initialTab || "vault");
 
     // Chỉnh sửa nhanh thông tin liên hệ tiệm
@@ -549,7 +549,18 @@ window.CRMUI.runJSXModule(String.raw`
                 </div>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onOpenTemplatesModal && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenTemplatesModal(client.id, "all")}
+                    className="text-[13.5px] font-extrabold px-3 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white shadow-sm"
+                    title="Mở Kho Mẫu Tin Nhắn Song Ngữ Việt/Anh (tự điền thông tin tiệm này)"
+                  >
+                    💬 Mẫu Tin Nhắn
+                  </button>
+                )}
+
                 <select
                   value={client.stage}
                   onChange={(e) => DataService.moveClientStage(client.id, e.target.value)}
@@ -1023,6 +1034,16 @@ window.CRMUI.runJSXModule(String.raw`
                         </button>
                       );
                     })}
+
+                    {onOpenTemplatesModal && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenTemplatesModal(client.id, "onboarding")}
+                        className="text-[13.5px] font-extrabold px-3 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 ml-auto"
+                      >
+                        💬 Mẫu xin Hồ sơ / Quyền GBP
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1059,6 +1080,15 @@ window.CRMUI.runJSXModule(String.raw`
                     >
                       Lưu vận đơn
                     </button>
+                    {onOpenTemplatesModal && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenTemplatesModal(client.id, "pos_shipping")}
+                        className="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-[13.5px] font-extrabold"
+                      >
+                        💬 Mẫu báo Tracking POS
+                      </button>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-3 gap-2">
@@ -1080,6 +1110,16 @@ window.CRMUI.runJSXModule(String.raw`
                         </button>
                       );
                     })}
+
+                    {onOpenTemplatesModal && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenTemplatesModal(client.id, "onboarding")}
+                        className="text-[13.5px] font-extrabold px-3 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 ml-auto"
+                      >
+                        💬 Mẫu xin Hồ sơ / Quyền GBP
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1271,6 +1311,16 @@ window.CRMUI.runJSXModule(String.raw`
                         </div>
                       );
                     })}
+
+                    {onOpenTemplatesModal && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenTemplatesModal(client.id, "onboarding")}
+                        className="text-[13.5px] font-extrabold px-3 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 ml-auto"
+                      >
+                        💬 Mẫu xin Hồ sơ / Quyền GBP
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1477,13 +1527,24 @@ window.CRMUI.runJSXModule(String.raw`
                   onSubmit={handleCreateTicket}
                   className="bg-white rounded-2xl border-2 border-rose-200 p-4 space-y-3 shadow-card"
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h3 className="text-base font-black text-slate-900">
                       ➕ Ghi Nhận Vấn Đề Mới (10-Second Support Ticket)
                     </h3>
-                    <span className="text-[13px] font-bold text-slate-500">
-                      Tự động bật cảnh báo trên Kanban & Hàng đợi Support
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {onOpenTemplatesModal && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenTemplatesModal(client.id, "support_review")}
+                          className="text-[13px] font-extrabold px-3 py-1 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200"
+                        >
+                          💬 Mẫu xử lý Review 1 sao & Báo xong lỗi
+                        </button>
+                      )}
+                      <span className="text-[13px] font-bold text-slate-500">
+                        Tự động bật cảnh báo trên Kanban & Hàng đợi Support
+                      </span>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -1836,6 +1897,15 @@ window.CRMUI.runJSXModule(String.raw`
                     >
                       ✅ Đánh dấu đã gửi báo cáo hôm nay
                     </button>
+                    {onOpenTemplatesModal && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenTemplatesModal(client.id, "renewal_upsell")}
+                        className="px-4 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-[14px] font-extrabold"
+                      >
+                        📚 Kho Mẫu Nhắc Gia Hạn / Upsell POS
+                      </button>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
