@@ -1462,6 +1462,196 @@ if ($action === 'ai_extract' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     exit;
 }
 
+// ==================== LƯU & PHÁT FILE GHI ÂM CUỘC GỌI + GEMINI AUDIO AI ANALYZER ====================
+$callAudioDir = $dataDir . DIRECTORY_SEPARATOR . 'call-audio';
+if (!is_dir($callAudioDir)) {
+    @mkdir($callAudioDir, 0755, true);
+}
+
+if ($action === 'upload_call_audio' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $in = json_decode((string)file_get_contents('php://input'), true);
+    if (!is_array($in) || empty($in['base64Audio'])) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Thiếu dữ liệu âm thanh cuộc gọi.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $rawId = isset($in['recId']) ? preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$in['recId']) : ('rec_' . time() . '_' . mt_rand(1000, 9999));
+    if ($rawId === '') $rawId = 'rec_' . time();
+    $extMap = [
+        'audio/webm' => 'webm',
+        'video/webm' => 'webm',
+        'audio/ogg'  => 'ogg',
+        'audio/mpeg' => 'mp3',
+        'audio/mp3'  => 'mp3',
+        'audio/mp4'  => 'm4a',
+        'audio/x-m4a'=> 'm4a',
+        'audio/aac'  => 'm4a',
+        'audio/wav'  => 'wav'
+    ];
+    $mimeClean = strtolower(trim(explode(';', (string)($in['mimeType'] ?? 'audio/webm'))[0]));
+    $ext = isset($extMap[$mimeClean]) ? $extMap[$mimeClean] : preg_replace('/[^a-z0-9]/', '', strtolower((string)($in['ext'] ?? 'webm')));
+    if (!in_array($ext, ['webm', 'ogg', 'mp3', 'm4a', 'wav', 'mp4'], true)) $ext = 'webm';
+
+    $b64 = (string)$in['base64Audio'];
+    if (strpos($b64, ',') !== false) {
+        $b64 = substr($b64, strpos($b64, ',') + 1);
+    }
+    $bin = base64_decode($b64, true);
+    if ($bin === false || strlen($bin) < 64) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Dữ liệu âm thanh không hợp lệ.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    if (strlen($bin) > 26 * 1024 * 1024) {
+        http_response_code(413);
+        echo json_encode(['ok' => false, 'error' => 'File ghi âm vượt quá giới hạn 25MB.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    $safeFile = substr($rawId, 0, 72) . '.' . $ext;
+    $destPath = $callAudioDir . DIRECTORY_SEPARATOR . $safeFile;
+    @file_put_contents($destPath, $bin);
+
+    echo json_encode([
+        'ok'        => true,
+        'fileName'  => $safeFile,
+        'sizeBytes' => strlen($bin),
+        'streamUrl' => 'api.php?action=stream_call_audio&file=' . rawurlencode($safeFile)
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'stream_call_audio' && $_SERVER['REQUEST_METHOD'] === 'GET') {
+    $fileReq = isset($_GET['file']) ? basename((string)$_GET['file']) : '';
+    if (!preg_match('/^[a-zA-Z0-9_-]{3,80}\.(webm|ogg|mp3|m4a|wav|mp4)$/', $fileReq)) {
+        http_response_code(404);
+        echo json_encode(['ok' => false, 'error' => 'Không tìm thấy file ghi âm.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $fp = $callAudioDir . DIRECTORY_SEPARATOR . $fileReq;
+    if (!is_file($fp)) {
+        http_response_code(404);
+        echo json_encode(['ok' => false, 'error' => 'File ghi âm không tồn tại trên máy chủ.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $ext = strtolower(pathinfo($fp, PATHINFO_EXTENSION));
+    $ctMap = [
+        'webm' => 'audio/webm',
+        'ogg'  => 'audio/ogg',
+        'mp3'  => 'audio/mpeg',
+        'm4a'  => 'audio/mp4',
+        'mp4'  => 'audio/mp4',
+        'wav'  => 'audio/wav'
+    ];
+    $ct = isset($ctMap[$ext]) ? $ctMap[$ext] : 'application/octet-stream';
+    $size = filesize($fp);
+
+    header('Content-Type: ' . $ct);
+    header('Accept-Ranges: bytes');
+    header('Cache-Control: private, max-age=86400');
+
+    if (!empty($_SERVER['HTTP_RANGE']) && preg_match('/bytes=(\d+)-(\d*)/', (string)$_SERVER['HTTP_RANGE'], $m)) {
+        $start = (int)$m[1];
+        $end = ($m[2] !== '') ? min($size - 1, (int)$m[2]) : ($size - 1);
+        if ($start <= $end && $start < $size) {
+            http_response_code(206);
+            header("Content-Range: bytes {$start}-{$end}/{$size}");
+            header('Content-Length: ' . ($end - $start + 1));
+            $fh = fopen($fp, 'rb');
+            if ($fh) {
+                fseek($fh, $start);
+                $rem = $end - $start + 1;
+                while ($rem > 0 && !feof($fh)) {
+                    $chunk = fread($fh, min(65536, $rem));
+                    if ($chunk === false || $chunk === '') break;
+                    echo $chunk;
+                    $rem -= strlen($chunk);
+                }
+                fclose($fh);
+            }
+            exit;
+        }
+    }
+
+    header('Content-Length: ' . $size);
+    readfile($fp);
+    exit;
+}
+
+if ($action === 'ai_call_analyze' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $cur = ['provider' => 'gemini_ultra', 'apiKey' => ''];
+    if (file_exists($aiCfgFile)) {
+        $dec = json_decode((string)@file_get_contents($aiCfgFile), true);
+        if (is_array($dec)) $cur = array_merge($cur, $dec);
+    }
+    $in = json_decode((string)file_get_contents('php://input'), true);
+    if (!is_array($in)) $in = [];
+    $useKey = !empty($in['apiKey']) ? trim((string)$in['apiKey']) : (string)$cur['apiKey'];
+    $isGemKey = ($useKey !== '') && strpos($useKey, 'sk-') !== 0 && strpos($useKey, 'gsk_') !== 0;
+    if (!$isGemKey || !function_exists('curl_init')) {
+        echo json_encode(['ok' => false, 'noKey' => true], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    $mimeT = strtolower(trim(explode(';', (string)($in['mimeType'] ?? 'audio/webm'))[0]));
+    if ($mimeT === 'video/webm') $mimeT = 'audio/webm';
+    if ($mimeT === '') $mimeT = 'audio/webm';
+
+    $b64Audio = isset($in['base64Audio']) ? (string)$in['base64Audio'] : '';
+    if (strpos($b64Audio, ',') !== false) {
+        $b64Audio = substr($b64Audio, strpos($b64Audio, ',') + 1);
+    }
+    $promptText = isset($in['prompt']) ? (string)$in['prompt'] : '';
+    $parts = [['text' => $promptText]];
+    if ($b64Audio !== '') {
+        $parts[] = ['inline_data' => ['mime_type' => $mimeT, 'data' => $b64Audio]];
+    }
+
+    $body = [
+        'contents' => [['role' => 'user', 'parts' => $parts]],
+        'generationConfig' => [
+            'temperature'      => 0.2,
+            'maxOutputTokens'  => 2048,
+            'responseMimeType' => 'application/json'
+        ]
+    ];
+
+    $rawText = '';
+    $usedModel = '';
+    foreach (['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-pro'] as $mCandidate) {
+        $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCandidate . ':generateContent?key=' . urlencode($useKey));
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+            CURLOPT_POSTFIELDS     => json_encode($body),
+            CURLOPT_TIMEOUT        => 55
+        ]);
+        $respRaw = curl_exec($ch);
+        curl_close($ch);
+        $dec = json_decode((string)$respRaw, true);
+        if (!empty($dec['candidates'][0]['content']['parts'])) {
+            foreach ($dec['candidates'][0]['content']['parts'] as $p) {
+                if (empty($p['thought'])) $rawText .= ($p['text'] ?? '');
+            }
+            if (trim($rawText) === '') {
+                foreach ($dec['candidates'][0]['content']['parts'] as $p) $rawText .= ($p['text'] ?? '');
+            }
+            if (trim($rawText) !== '') {
+                $usedModel = $mCandidate;
+                break;
+            }
+        }
+    }
+
+    echo json_encode([
+        'ok'        => (trim($rawText) !== ''),
+        'rawJson'   => $rawText,
+        'modelUsed' => $usedModel
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 if ($action === 'ai_chat' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $cur = ['provider' => 'gemini_ultra', 'apiKey' => ''];
     if (file_exists($aiCfgFile)) {

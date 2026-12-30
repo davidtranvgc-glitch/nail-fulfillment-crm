@@ -1,5 +1,5 @@
 {
-    "buildId":  "20261231-040335",
-    "updatedAt":  "2026-12-31T04:03:35.8241640+07:00",
-    "notes":  "CRM Sale Cold Call: Sắp xếp thứ tự ưu tiên thanh công cụ trái (+ Thêm SĐT -\u003e Mẫu SMS -\u003e Mail -\u003e Kho Ảnh -\u003e Báo Cáo Sale -\u003e Tạo Invoice) \u0026 ẩn nút Thông báo bật"
+    "buildId":  "20261231-043859",
+    "updatedAt":  "2026-12-31T04:38:59.5955881+07:00",
+    "notes":  "CRM Sale Cold Call: Bổ sung Gọi RingCentral + Ghi âm 2 chiều (Mic + System Audio) + Gemini Audio AI tự Note ý chính \u0026 đánh giá % tiềm năng chốt"
 }
