@@ -1678,6 +1678,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $item['callRecordings'] = $mergedRecs;
                     }
 
+                    $prevCare = isset($prev['lastCaredAt']) ? (int)$prev['lastCaredAt'] : 0;
+                    $itemCare = isset($item['lastCaredAt']) ? (int)$item['lastCaredAt'] : 0;
+                    if ($itemCare <= 0 && $prevCare > 0) {
+                        $item['lastCaredAt'] = $prevCare;
+                    }
+
                     // Không để bản ghi "raw" cũ ghi đè trạng thái đã chăm sóc / Closed Won
                     if (($item['status'] ?? 'raw') === 'raw' && ($prev['status'] ?? 'raw') !== 'raw') {
                         $explicitRevert = !empty($item['callLogs'][0]) && (($item['callLogs'][0]['stageTo'] ?? '') === 'raw');
