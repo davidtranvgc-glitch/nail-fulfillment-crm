@@ -1137,8 +1137,9 @@ if ($action === 'fulfillment_reverse' && $_SERVER['REQUEST_METHOD'] === 'POST') 
     exit;
 }
 
-if ($action === 'message_templates') {
-    $tplFile = $dataDir . DIRECTORY_SEPARATOR . 'message-templates.json';
+if ($action === 'message_templates' || $action === 'sale_sms_templates') {
+    $tplFileName = ($action === 'sale_sms_templates') ? 'sale-sms-templates.json' : 'message-templates.json';
+    $tplFile = $dataDir . DIRECTORY_SEPARATOR . $tplFileName;
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $in = json_decode((string)file_get_contents('php://input'), true);
         if (is_array($in) && isset($in['templates']) && is_array($in['templates'])) {
@@ -1653,6 +1654,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         });
                         $item['callLogs'] = $mergedLogs;
                         $item['callCount'] = max((int)($item['callCount'] ?? 0), (int)($prev['callCount'] ?? 0), count($mergedLogs));
+                    }
+
+                    // Hợp nhất callRecordings (Link ghi âm cuộc gọi chốt mẫu không bao giờ bị mất)
+                    $recMap = [];
+                    foreach ([$item['callRecordings'] ?? [], $prev['callRecordings'] ?? []] as $rArr) {
+                        if (is_array($rArr)) {
+                            foreach ($rArr as $rc) {
+                                if (!is_array($rc)) continue;
+                                $rk = !empty($rc['id']) ? (string)$rc['id'] : (($rc['url'] ?? '') . '_' . ($rc['at'] ?? ''));
+                                if ($rk !== '' && !isset($recMap[$rk])) $recMap[$rk] = $rc;
+                            }
+                        }
+                    }
+                    if (!empty($recMap)) {
+                        $mergedRecs = array_values($recMap);
+                        usort($mergedRecs, function ($a, $b) {
+                            return strcmp((string)($b['at'] ?? ''), (string)($a['at'] ?? ''));
+                        });
+                        $item['callRecordings'] = $mergedRecs;
                     }
 
                     // Không để bản ghi "raw" cũ ghi đè trạng thái đã chăm sóc / Closed Won
