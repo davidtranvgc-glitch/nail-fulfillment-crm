@@ -1144,21 +1144,24 @@ if ($action === 'message_templates' || $action === 'sale_sms_templates') {
         $in = json_decode((string)file_get_contents('php://input'), true);
         if (is_array($in) && isset($in['templates']) && is_array($in['templates'])) {
             @file_put_contents($tplFile, json_encode([
-                'updatedAt' => gmdate('c'),
-                'templates' => $in['templates']
+                'updatedAt'  => gmdate('c'),
+                'templates'  => $in['templates'],
+                'deletedIds' => (isset($in['deletedIds']) && is_array($in['deletedIds']) && !empty($in['deletedIds'])) ? $in['deletedIds'] : new stdClass()
             ], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
         }
         echo json_encode(['ok' => true], JSON_UNESCAPED_UNICODE);
         exit;
     }
     $list = [];
+    $delMap = new stdClass();
     if (file_exists($tplFile)) {
         $dec = json_decode((string)@file_get_contents($tplFile), true);
-        if (is_array($dec) && isset($dec['templates']) && is_array($dec['templates'])) {
-            $list = $dec['templates'];
+        if (is_array($dec)) {
+            if (isset($dec['templates']) && is_array($dec['templates'])) $list = $dec['templates'];
+            if (isset($dec['deletedIds']) && is_array($dec['deletedIds']) && !empty($dec['deletedIds'])) $delMap = $dec['deletedIds'];
         }
     }
-    echo json_encode(['ok' => true, 'templates' => $list], JSON_UNESCAPED_UNICODE);
+    echo json_encode(['ok' => true, 'templates' => $list, 'deletedIds' => $delMap], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
