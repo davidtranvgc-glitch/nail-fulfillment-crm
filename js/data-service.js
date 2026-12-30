@@ -132,16 +132,33 @@
 
   function isOldV1DemoRecord(c) {
     if (!c) return false;
+    if (c.isSampleData || c.isDemo) return true;
     const id = String(c.id || "");
     const ext = String(c.external_lead_id || "");
-    if (id.startsWith("client_seed_")) return true;
-    if (String(c.salonName || "").includes("Sync Test")) return true;
-    const v1Ext = new Set([
-      "CC-WON-1041", "CC-WON-1035", "CC-WON-1049",
-      "CC-WON-1028", "CC-WON-1022", "CC-WON-0912",
-      "CC-WON-0804", "CC-WON-0988", "CC-WON-0945"
+    const salon = String(c.salonName || "");
+    const phone = Catalog.normalizeUSPhone(c.normalizedPhone || c.mobilePhone || c.phone || "");
+    if (
+      id.startsWith("client_seed_") ||
+      id.startsWith("sample_salon_") ||
+      id.startsWith("DEMO_") ||
+      ext.startsWith("DEMO_") ||
+      ext.startsWith("CC-WON-") ||
+      ext.startsWith("CC-WEBHOOK-") ||
+      ext.startsWith("CC-LIVE-")
+    ) {
+      return true;
+    }
+    if (/\[MẪU\]/i.test(salon) || /Sync Test/i.test(salon)) return true;
+    if (/^\d{3}55501\d{2}$/.test(phone)) return true;
+    const bannedExt = new Set([
+      "WON-2401", "WON-2395", "WON-2388", "WON-2340",
+      "WON-2290", "WON-2104", "WON-1980", "WON-2175"
     ]);
-    return v1Ext.has(ext);
+    const bannedSamplePhones = new Set([
+      "7145582391", "4047318842", "7138926410", "4076259183",
+      "4807193360", "7034489021", "4256107845", "8564925518"
+    ]);
+    return bannedExt.has(ext) || bannedSamplePhones.has(phone);
   }
 
   function parseUrlSyncParams() {
@@ -1515,6 +1532,9 @@
     if (!payload || typeof payload !== "object") {
       throw new Error("Payload tiếp nhận không hợp lệ.");
     }
+    if (isOldV1DemoRecord(payload)) {
+      return { action: "skipped", client: null };
+    }
 
     const sourceLabelMap = {
       manual_intake: "Nhập nhanh Deal mới",
@@ -2256,9 +2276,8 @@
   }
 
   async function clearSampleDataOnly() {
-    try { localStorage.setItem(LS_V2_SAMPLE_PURGED, "1"); } catch (_) {}
-    const sampleIds = memoryClients.filter((c) => c.isSampleData || String(c.id).startsWith("sample_salon_")).map((c) => c.id);
-    memoryClients = memoryClients.filter((c) => !sampleIds.includes(c.id));
+    const sampleIds = memoryClients.filter((c) => isOldV1DemoRecord(c)).map((c) => c.id);
+    memoryClients = memoryClients.filter((c) => !isOldV1DemoRecord(c));
     await writeLocalOnly(memoryClients);
     for (const sid of sampleIds) queueClientDeleteDelta(sid);
     await flushPendingDeltaToServer();
@@ -2268,19 +2287,8 @@
   }
 
   async function restoreSampleSalons() {
-    try {
-      localStorage.removeItem(LS_V2_SAMPLE_PURGED);
-      localStorage.setItem(LS_V2_SAMPLE_SEEDED, "1");
-    } catch (_) {}
-    const samples = Catalog.getInitialSampleSalons().map(sanitizeClientRecord);
-    const nonSamples = memoryClients.filter((c) => !c.isSampleData && !String(c.id).startsWith("sample_salon_"));
-    memoryClients = [...samples, ...nonSamples];
-    await writeLocalOnly(memoryClients);
-    for (const s of samples) queueClientUpsertDelta(s);
-    await flushPendingDeltaToServer();
-    broadcastSyncEvent({ type: "sample_restored" });
-    notifySubscribers({ type: "sample_restored", count: samples.length });
-    return memoryClients;
+    // Đã tắt vĩnh viễn tính năng tự nạp data mẫu theo yêu cầu vận hành 100% data thật
+    return clearSampleDataOnly();
   }
 
   async function clearAllClients() {
@@ -2482,29 +2490,19 @@
     triggerDownload(blob, "SimpleCRM_PostSales_Clients_" + new Date().toISOString().slice(0, 10) + ".csv");
   }
 
-  // -------------------- KHỞI TẠO HỆ THỐNG (SEED 8 TIỆM NAIL MẪU NẾU CHƯA XÓA) --------------------
+  // -------------------- KHỞI TẠO HỆ THỐNG (100% SẠCH DATA MẪU — TỰ QUÉT & XÓA TRIỆT ĐỂ) --------------------
   async function init() {
+    try { localStorage.setItem(LS_V2_SAMPLE_PURGED, "1"); } catch (_) {}
     let existing = await readAllFromStorage();
-    let cleaned = Array.isArray(existing)
-      ? existing.filter((c) => !isOldV1DemoRecord(c)).map(sanitizeClientRecord)
-      : [];
+    const rawList = Array.isArray(existing) ? existing : [];
 
-    const samplePurged = Boolean(localStorage.getItem(LS_V2_SAMPLE_PURGED));
-    const sampleSeeded = Boolean(localStorage.getItem(LS_V2_SAMPLE_SEEDED));
+    // Nếu trình duyệt hoặc Server cũ còn sót bất kỳ bản ghi mẫu nào -> tự động xóa vĩnh viễn & bắn lệnh xóa lên Server
+    const demoJunkIds = rawList.filter((c) => isOldV1DemoRecord(c)).map((c) => c && c.id).filter(Boolean);
+    const cleaned = rawList.filter((c) => !isOldV1DemoRecord(c)).map(sanitizeClientRecord);
 
-    if (!samplePurged && (!sampleSeeded || cleaned.length === 0)) {
-      const sampleList = Catalog.getInitialSampleSalons().map(sanitizeClientRecord);
-      const existingIds = new Set(cleaned.map((c) => c.id));
-      for (const s of sampleList) {
-        if (!existingIds.has(s.id)) cleaned.push(s);
-      }
-      try { localStorage.setItem(LS_V2_SAMPLE_SEEDED, "1"); } catch (_) {}
-      await writeLocalOnly(cleaned);
-    } else {
-      if (samplePurged) {
-        cleaned = cleaned.filter((c) => !c.isSampleData);
-      }
-      await writeLocalOnly(cleaned);
+    await writeLocalOnly(cleaned);
+    if (demoJunkIds.length > 0) {
+      for (const jid of demoJunkIds) queueClientDeleteDelta(jid);
     }
 
     setupRealtimeChannels();

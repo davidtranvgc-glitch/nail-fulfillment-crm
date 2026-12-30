@@ -190,6 +190,34 @@ function normalizePhone10Php($raw) {
     return $d;
 }
 
+// Chặn & lọc sạch triệt để 100% mọi bản ghi Data Mẫu / Demo ở tầng Máy chủ Hostinger
+function isForbiddenDemoRecordPhp($rec, $fallbackKey = '') {
+    if (!is_array($rec)) return false;
+    if (!empty($rec['isDemo']) || !empty($rec['isSampleData'])) return true;
+    $id  = (string)($rec['id'] ?? $fallbackKey);
+    $ext = (string)($rec['external_lead_id'] ?? '');
+    $sal = (string)($rec['salonName'] ?? '');
+    $ph  = normalizePhone10Php($rec['normalizedPhone'] ?? ($rec['mobilePhone'] ?? ($rec['phone'] ?? '')));
+
+    foreach (['DEMO_', 'sample_salon_', 'client_seed_', 'CC-WON-', 'CC-WEBHOOK-', 'CC-LIVE-'] as $pfx) {
+        if ($id !== '' && strpos($id, $pfx) === 0) return true;
+        if ($ext !== '' && strpos($ext, $pfx) === 0) return true;
+    }
+    if (in_array($ext, ['WON-2401', 'WON-2395', 'WON-2388', 'WON-2340', 'WON-2290', 'WON-2104', 'WON-1980', 'WON-2175'], true)) {
+        return true;
+    }
+    if (in_array($ph, ['7145582391', '4047318842', '7138926410', '4076259183', '4807193360', '7034489021', '4256107845', '8564925518'], true)) {
+        return true;
+    }
+    if ($ph !== '' && preg_match('/^\d{3}55501\d{2}$/', $ph)) {
+        return true;
+    }
+    if ($sal !== '' && (stripos($sal, '[MẪU]') !== false || stripos($sal, 'Sync Test') !== false)) {
+        return true;
+    }
+    return false;
+}
+
 function defaultSalesDb() {
     return [
         'revision'   => 1,
@@ -221,9 +249,18 @@ function readSharedDb($file) {
     $dec = json_decode((string)$raw, true);
     if (!is_array($dec)) return $def;
     $dec['revision']   = isset($dec['revision']) ? (int)$dec['revision'] : 1;
-    $dec['leads']      = (isset($dec['leads']) && is_array($dec['leads'])) ? $dec['leads'] : [];
+    $rawLeads          = (isset($dec['leads']) && is_array($dec['leads'])) ? $dec['leads'] : [];
     $dec['deletedIds'] = (isset($dec['deletedIds']) && is_array($dec['deletedIds'])) ? $dec['deletedIds'] : [];
-    $dec['salesTeam']  = (isset($dec['salesTeam']) && is_array($dec['salesTeam']) && count($dec['salesTeam']) > 0) ? $dec['salesTeam'] : ['Leon', 'Sully'];
+    $cleanLeads = [];
+    foreach ($rawLeads as $k => $v) {
+        if (isForbiddenDemoRecordPhp($v, (string)$k)) {
+            $dec['deletedIds'][(string)$k] = gmdate('c');
+            continue;
+        }
+        $cleanLeads[$k] = $v;
+    }
+    $dec['leads']     = $cleanLeads;
+    $dec['salesTeam'] = (isset($dec['salesTeam']) && is_array($dec['salesTeam']) && count($dec['salesTeam']) > 0) ? $dec['salesTeam'] : ['Leon', 'Sully'];
     return $dec;
 }
 
@@ -239,8 +276,17 @@ function readFulfillDb($file) {
     $dec = json_decode((string)$raw, true);
     if (!is_array($dec)) return $def;
     $dec['revision']   = isset($dec['revision']) ? (int)$dec['revision'] : 1;
-    $dec['clients']    = (isset($dec['clients']) && is_array($dec['clients'])) ? $dec['clients'] : [];
+    $rawClients        = (isset($dec['clients']) && is_array($dec['clients'])) ? $dec['clients'] : [];
     $dec['deletedIds'] = (isset($dec['deletedIds']) && is_array($dec['deletedIds'])) ? $dec['deletedIds'] : [];
+    $cleanClients = [];
+    foreach ($rawClients as $k => $v) {
+        if (isForbiddenDemoRecordPhp($v, (string)$k)) {
+            $dec['deletedIds'][(string)$k] = gmdate('c');
+            continue;
+        }
+        $cleanClients[$k] = $v;
+    }
+    $dec['clients'] = $cleanClients;
     return $dec;
 }
 
@@ -352,6 +398,8 @@ function fetchRemoteOtaManifest($ghApiUrl, $rawUrl, $timeoutSec = 5) {
 }
 
 function runOtaSyncIfAvailable($rootCrmDir, $otaVersionFile, $otaStateFile, $ghApiUrl, $rawUrl, $forceNow = false) {
+    @ignore_user_abort(true);
+    @set_time_limit(90);
     $now = time();
     $curBuild = getCurrentBuildId($otaVersionFile);
 
@@ -922,10 +970,25 @@ if ($action === 'fulfillment_sync') {
                 }
             }
 
+            // Tự động quét sạch mọi bản ghi mẫu còn sót trên ổ cứng Server
+            foreach (array_keys($fDb['clients']) as $ek) {
+                if (isForbiddenDemoRecordPhp($fDb['clients'][$ek], (string)$ek)) {
+                    $fDb['deletedIds'][(string)$ek] = $nowIso;
+                    unset($fDb['clients'][$ek]);
+                    $changed = true;
+                }
+            }
+
             if (!empty($payload['upserts']) && is_array($payload['upserts'])) {
                 foreach ($payload['upserts'] as $client) {
                     if (!is_array($client) || empty($client['id'])) continue;
                     $cid = (string)$client['id'];
+                    if (isForbiddenDemoRecordPhp($client, $cid)) {
+                        $fDb['deletedIds'][$cid] = $nowIso;
+                        unset($fDb['clients'][$cid]);
+                        $changed = true;
+                        continue;
+                    }
                     unset($fDb['deletedIds'][$cid]);
 
                     if (isset($fDb['clients'][$cid]) && is_array($fDb['clients'][$cid])) {
@@ -1514,10 +1577,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
 
+        // Tự động quét sạch mọi bản ghi mẫu DEMO_* còn sót trên ổ cứng Server
+        foreach (array_keys($db['leads']) as $ek) {
+            if (isForbiddenDemoRecordPhp($db['leads'][$ek], (string)$ek)) {
+                $db['deletedIds'][(string)$ek] = $nowIso;
+                unset($db['leads'][$ek]);
+                $changed = true;
+            }
+        }
+
         if (!empty($payload['upserts']) && is_array($payload['upserts'])) {
             foreach ($payload['upserts'] as $item) {
                 if (!is_array($item) || empty($item['id'])) continue;
                 $idStr = (string)$item['id'];
+                if (isForbiddenDemoRecordPhp($item, $idStr)) {
+                    $db['deletedIds'][$idStr] = $nowIso;
+                    unset($db['leads'][$idStr]);
+                    $changed = true;
+                    continue;
+                }
                 unset($db['deletedIds'][$idStr]);
 
                 // Gộp thông minh với bản ghi hiện có trên Server để không mất lịch sử cuộc gọi & huy hiệu tiến độ Vận Hành

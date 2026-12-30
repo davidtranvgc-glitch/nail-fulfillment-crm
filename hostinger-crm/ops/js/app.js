@@ -420,11 +420,14 @@ window.CRMUI.runJSXModule(String.raw`
       showToast("Đã chuyển " + targetClient.salonName + " sang cột mới!", "success");
     };
 
-    const handleSimulateWebhook = async () => {
-      setActiveView("kanban");
-      const res = await DataService.simulateColdCallDeal();
-      if (res && res.client) {
-        flashCard(res.client.id);
+    const handleSyncRealDealsNow = async () => {
+      showToast("🔄 Đang đồng bộ các khách hàng Đã Chốt (Closed Won) thật từ CRM Sale...", "info");
+      await DataService.discoverAndSyncOnlineServer(true);
+      const res = await DataService.syncClosedWonFromColdCall({ silent: false });
+      if (res && res.created > 0) {
+        showToast("✅ Đã đồng bộ " + res.created + " khách Closed Won mới từ CRM Sale!", "success");
+      } else {
+        showToast("✓ Dữ liệu đã đồng bộ mới nhất (" + clients.length + " tiệm đang quản lý).", "success");
       }
     };
 
@@ -531,11 +534,11 @@ window.CRMUI.runJSXModule(String.raw`
 
                 <button
                   type="button"
-                  onClick={handleSimulateWebhook}
-                  className="px-3.5 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-[13.5px] font-extrabold whitespace-nowrap"
-                  title="Kiểm thử hàm cổng chờ receiveClosedDeal(payload)"
+                  onClick={handleSyncRealDealsNow}
+                  className="px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-300 text-[13.5px] font-extrabold whitespace-nowrap"
+                  title="Kéo toàn bộ đơn Closed Won thật từ CRM Sale Cold Call về bảng"
                 >
-                  ⚡ Giả lập nhận Deal từ App Cold Call
+                  🔄 Đồng bộ Deal từ CRM Sale
                 </button>
 
                 <button
@@ -693,24 +696,6 @@ window.CRMUI.runJSXModule(String.raw`
                   );
                 })}
               </nav>
-
-              {kpiStats.sampleSalonsCount > 0 && (
-                <div className="flex items-center gap-2 text-[13px] bg-sky-50 border border-sky-200 px-3 py-1 rounded-xl">
-                  <span className="font-semibold text-sky-900">
-                    Đang bật <strong>{kpiStats.sampleSalonsCount} tiệm mẫu</strong> để test
-                  </span>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await DataService.clearSampleDataOnly();
-                      showToast("🧹 Đã xóa 8 data mẫu — Sẵn sàng vận hành dữ liệu thật!", "success");
-                    }}
-                    className="font-extrabold text-rose-700 hover:underline"
-                  >
-                    Xóa mẫu
-                  </button>
-                </div>
-              )}
             </div>
           </div>
         </header>

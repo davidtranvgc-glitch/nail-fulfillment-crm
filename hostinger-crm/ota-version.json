@@ -1,5 +1,5 @@
 {
-    "buildId":  "20261230-055801",
-    "updatedAt":  "2026-12-30T05:58:01.4880999+07:00",
-    "notes":  "Nâng cấp CRM Hậu Mãi V2: 4 Góc nhìn vai trò (Kanban, Marketing, Support, Radar AM), Quản lý hạn gói có Audit Log, Ngăn hồ sơ 4 Tab \u0026 8 tiệm mẫu Mỹ"
+    "buildId":  "20261230-212511",
+    "updatedAt":  "2026-12-30T21:25:12.2250281+07:00",
+    "notes":  "Fix bảng Chốt Đơn khung ngang rộng 1260px \u0026 xóa triệt để tự động nạp data mẫu ở cả CRM Sale và CRM Nội Bộ"
 }

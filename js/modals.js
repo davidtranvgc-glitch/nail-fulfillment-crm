@@ -647,31 +647,23 @@ window.CRMUI.runJSXModule(String.raw`
               )}
             </div>
 
-            {/* Quản lý 8 Data Mẫu & Dọn sạch dữ liệu */}
-            <div className="p-4 rounded-2xl bg-amber-50/70 border border-amber-200 space-y-2.5">
-              <div className="font-black text-amber-950">🧪 Quản lý Bộ 8 Tiệm Nail Mẫu Kiểm Thử</div>
+            {/* Công cụ làm sạch dữ liệu (Đã tắt vĩnh viễn tự nạp Data Mẫu) */}
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="font-black text-slate-900">🧹 Bảo trì & Làm sạch dữ liệu (Chế độ 100% Data Thật)</div>
+              <p className="text-[13.5px] text-slate-600">
+                Tính năng tự động điền dữ liệu mẫu đã được tắt triệt để. Hệ thống chỉ lưu trữ và đồng bộ khách hàng thật của bạn.
+              </p>
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={async () => {
                     await DataService.clearSampleDataOnly();
-                    showToast("🧹 Đã gỡ sạch 8 tiệm mẫu (giữ nguyên toàn bộ khách hàng thật)!", "success");
+                    showToast("🧹 Đã quét sạch mọi bản ghi mẫu / ảo (giữ nguyên 100% khách hàng thật)!", "success");
                     onClose();
                   }}
-                  className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold"
+                  className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-extrabold"
                 >
-                  🧹 Xóa 8 Data Mẫu (Chạy thực tế)
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await DataService.restoreSampleSalons();
-                    showToast("✨ Đã nạp lại 8 hồ sơ tiệm Nail mẫu để kiểm thử!", "success");
-                    onClose();
-                  }}
-                  className="px-4 py-2 rounded-xl bg-white border border-amber-300 text-amber-900 font-extrabold"
-                >
-                  ✨ Nạp lại 8 Tiệm Mẫu
+                  🧹 Quét Sạch Dữ Liệu Mẫu / Ảo
                 </button>
 
                 {!confirmWipeAll ? (
@@ -680,7 +672,7 @@ window.CRMUI.runJSXModule(String.raw`
                     onClick={() => setConfirmWipeAll(true)}
                     className="px-4 py-2 rounded-xl bg-white border border-rose-300 text-rose-700 font-bold"
                   >
-                    🗑️ Xóa sạch toàn bộ
+                    🗑️ Xóa sạch toàn bộ dữ liệu
                   </button>
                 ) : (
                   <button
