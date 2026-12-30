@@ -1610,8 +1610,8 @@ if ($action === 'ai_call_analyze' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $body = [
         'contents' => [['role' => 'user', 'parts' => $parts]],
         'generationConfig' => [
-            'temperature'      => 0.2,
-            'maxOutputTokens'  => 2048,
+            'temperature'      => 0.1,
+            'maxOutputTokens'  => 4096,
             'responseMimeType' => 'application/json'
         ]
     ];
