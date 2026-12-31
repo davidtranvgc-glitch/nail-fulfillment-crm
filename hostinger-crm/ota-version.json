@@ -1,5 +1,5 @@
 {
-    "buildId":  "20261231-191736",
-    "updatedAt":  "2026-12-31T19:17:36.7497594+07:00",
-    "notes":  "Update UI to Fintech Xanh Ngoc 5-Tone Palette (#0B2A24, #0F766E, #14B8A6, #CCFBF1, #F7FAF9) with San Francisco Typography"
+    "buildId":  "20261231-233111",
+    "updatedAt":  "2026-12-31T23:31:11.5722703+07:00",
+    "notes":  "Expand Google Maps Finder: support Salon Name / Address search while defaulting 5-digit ZIP codes to \u0027Nail Salon + zipcode\u0027"
 }
