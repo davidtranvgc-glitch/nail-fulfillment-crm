@@ -235,17 +235,17 @@
     const overlay = document.createElement("div");
     overlay.id = "simplecrm-pin-overlay";
     overlay.style.cssText =
-      "position:fixed;inset:0;z-index:2147483646;background:radial-gradient(circle at top,#B7EDFF 0%,#EFFAFB 50%,#E5F5F4 100%);display:flex;align-items:center;justify-content:center;padding:20px;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','SF Pro Display','San Francisco','Inter','Plus Jakarta Sans',system-ui,sans-serif;";
+      "position:fixed;inset:0;z-index:2147483646;background:radial-gradient(circle at top,#DDF2FC 0%,#EFF9F4 50%,#F4FAE8 100%);display:flex;align-items:center;justify-content:center;padding:20px;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','SF Pro Display','San Francisco','Inter','Plus Jakarta Sans',system-ui,sans-serif;";
 
     overlay.innerHTML =
-      '<div style="width:100%;max-width:430px;background:rgba(255,255,255,0.96);backdrop-filter:blur(16px);border:1.5px solid #B7EDFF;border-radius:28px;padding:32px 28px;box-shadow:0 24px 60px -15px rgba(61,154,139,0.22);text-align:center;">' +
-      '<div style="width:62px;height:62px;margin:0 auto 14px;border-radius:20px;background:linear-gradient(135deg,#3D9A8B,#2EB19F);display:flex;align-items:center;justify-content:center;color:#fff;font-size:28px;box-shadow:0 10px 24px rgba(46,177,159,0.28);">🔒</div>' +
-      '<div style="font-size:13px;font-weight:800;letter-spacing:0.08em;text-transform:uppercase;color:#3D9A8B;margin-bottom:4px;">Simple Marketing US • Internal CRM</div>' +
-      '<h2 style="margin:0 0 6px;font-size:24px;font-weight:800;letter-spacing:-0.02em;color:#1E2D3B;">Nhập Mã PIN Nội Bộ</h2>' +
+      '<div style="width:100%;max-width:430px;background:rgba(255,255,255,0.96);backdrop-filter:blur(16px);border:1.5px solid #75BDE0;border-radius:28px;padding:32px 28px;box-shadow:0 24px 60px -15px rgba(117,189,224,0.28);text-align:center;">' +
+      '<div style="width:62px;height:62px;margin:0 auto 14px;border-radius:20px;background:linear-gradient(135deg,#75BDE0,#78D1D2,#97DBAE);display:flex;align-items:center;justify-content:center;color:#162C3B;font-size:28px;box-shadow:0 10px 24px rgba(120,209,210,0.3);">🔒</div>' +
+      '<div style="font-size:13px;font-weight:800;letter-spacing:0.08em;text-transform:uppercase;color:#27779E;margin-bottom:4px;">Simple Marketing US • Internal CRM</div>' +
+      '<h2 style="margin:0 0 6px;font-size:24px;font-weight:800;letter-spacing:-0.02em;color:#1E2E3E;">Nhập Mã PIN Nội Bộ</h2>' +
       '<p style="margin:0 0 22px;font-size:15px;color:#475569;line-height:1.45;">Nhập mã PIN 6 số để mở khóa & đồng bộ dữ liệu trực tuyến (/crm/sale & /crm/ops)</p>' +
       '<div style="margin-bottom:16px;">' +
       '<input id="simplecrm-pin-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="• • • • • •" ' +
-      'style="width:100%;box-sizing:border-box;text-align:center;font-size:30px;font-weight:800;letter-spacing:14px;padding:14px 16px;border-radius:18px;border:2px solid #63C2D2;background:#F4FBFB;color:#1E2D3B;outline:none;transition:all 0.15s;" />' +
+      'style="width:100%;box-sizing:border-box;text-align:center;font-size:30px;font-weight:800;letter-spacing:14px;padding:14px 16px;border-radius:18px;border:2px solid #75BDE0;background:#F4FAF9;color:#1E2E3E;outline:none;transition:all 0.15s;" />' +
       "</div>" +
       '<div id="simplecrm-pin-error" style="min-height:22px;font-size:14px;font-weight:800;color:#e11d48;margin-bottom:10px;"></div>' +
       '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:18px;" id="simplecrm-pin-pad">' +
@@ -254,10 +254,10 @@
           const isAction = k === "Xóa" || k === "Mở";
           const bg =
             k === "Mở"
-              ? "background:linear-gradient(135deg,#3D9A8B,#2EB19F);color:#fff;border:none;"
+              ? "background:linear-gradient(135deg,#75BDE0,#97DBAE);color:#152B3A;border:none;"
               : isAction
               ? "background:#f1f5f9;color:#475569;border:1px solid #cbd5e1;"
-              : "background:#ffffff;color:#1E2D3B;border:1px solid #e2e8f0;";
+              : "background:#ffffff;color:#1E2E3E;border:1px solid #e2e8f0;";
           return (
             '<button type="button" data-key="' +
             k +
@@ -271,7 +271,7 @@
         .join("") +
       "</div>" +
       '<label style="display:inline-flex;align-items:center;gap:8px;font-size:14px;font-weight:700;color:#334155;cursor:pointer;user-select:none;">' +
-      '<input id="simplecrm-pin-remember" type="checkbox" checked style="width:17px;height:17px;accent-color:#3D9A8B;" />' +
+      '<input id="simplecrm-pin-remember" type="checkbox" checked style="width:17px;height:17px;accent-color:#75BDE0;" />' +
       "<span>Ghi nhớ thiết bị nội bộ này (30 ngày)</span>" +
       "</label>" +
       "</div>";

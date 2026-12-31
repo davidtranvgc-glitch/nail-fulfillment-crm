@@ -5,12 +5,12 @@
    ========================================================================== */
 
 :root {
-  --brand-cobalt: #3D9A8B;
-  --brand-aqua: #2EB19F;
-  --brand-azure: #63C2D2;
-  --brand-ice: #B7EDFF;
-  --bg-canvas: #F4FBFB;
-  --text-primary: #1E2D3B;
+  --brand-cobalt: #75BDE0;
+  --brand-aqua: #97DBAE;
+  --brand-azure: #78D1D2;
+  --brand-ice: #CDE4AD;
+  --bg-canvas: #F4FAF8;
+  --text-primary: #1E2E3E;
 }
 
 *, *::before, *::after {
@@ -21,7 +21,7 @@ html, body {
   margin: 0;
   padding: 0;
   min-height: 100vh;
-  background: linear-gradient(180deg, #ECFAFE 0%, #F4FBFB 36%, #F9FDFD 100%);
+  background: linear-gradient(180deg, #EDF8FC 0%, #F4FAF7 44%, #F8FCF5 100%);
   background-attachment: fixed;
   color: var(--text-primary);
   font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'San Francisco', 'Inter', 'Plus Jakarta Sans', 'Segoe UI', Roboto, sans-serif;
@@ -106,7 +106,7 @@ html, body {
 
 .card-just-arrived {
   animation: pulseArrival 1.8s ease-out 2;
-  border-color: #2EB19F !important;
+  border-color: #97DBAE !important;
 }
 
 /* Slide-over drawer animation */
