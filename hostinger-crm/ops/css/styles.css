@@ -21,9 +21,9 @@ html, body {
   margin: 0;
   padding: 0;
   min-height: 100vh;
-  background: #F7FAF9;
+  background: #F6F8F8;
   background-attachment: fixed;
-  color: var(--text-primary);
+  color: #0F172A;
   font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'San Francisco', 'Inter', 'Plus Jakarta Sans', 'Segoe UI', Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
@@ -34,31 +34,37 @@ html, body {
   height: 7px;
 }
 ::-webkit-scrollbar-track {
-  background: rgba(215, 236, 250, 0.35);
+  background: #F1F5F9;
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(137, 160, 191, 0.45);
+  background: #CBD5E1;
   border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(88, 112, 148, 0.7);
+  background: #94A3B8;
 }
 
 /* Brand Logo Styling */
 .brand-logo-box {
-  width: 46px;
-  height: 46px;
-  border-radius: 14px;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
   background: #FFFFFF;
-  border: 1.5px solid #BFDBFE;
-  box-shadow: 0 4px 14px rgba(29, 57, 207, 0.12);
+  border: 1px solid #E2E8F0;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
   display: flex;
   align-items: center;
   justify-content: center;
   overflow: hidden;
   flex-shrink: 0;
 }
+
+/* Enterprise Business Geometry Overrides */
+.rounded-3xl { border-radius: 14px !important; }
+.rounded-2xl { border-radius: 11px !important; }
+.rounded-xl { border-radius: 8.5px !important; }
+button.rounded-full, a.rounded-full { border-radius: 8px !important; }
 
 .brand-logo-img {
   width: 100%;
