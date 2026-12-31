@@ -48,6 +48,8 @@ $mediaFile       = $dataDir . DIRECTORY_SEPARATOR . 'media-library.json';
 $aiCfgFile       = $dataDir . DIRECTORY_SEPARATOR . 'ai-config.local.json';
 $aiKbFile        = $dataDir . DIRECTORY_SEPARATOR . 'ai-knowledge.json';
 $pinCfgFile      = $dataDir . DIRECTORY_SEPARATOR . 'pin-config.local.json';
+$emailTrackFile  = $dataDir . DIRECTORY_SEPARATOR . 'email-tracking.json';
+$commCfgFile     = $dataDir . DIRECTORY_SEPARATOR . 'commission-settings.json';
 $otaStateFile    = $dataDir . DIRECTORY_SEPARATOR . 'ota-check-state.json';
 $otaVersionFile  = $rootCrmDir . DIRECTORY_SEPARATOR . 'ota-version.json';
 $dailyBackupDir  = $dataDir . DIRECTORY_SEPARATOR . 'daily-backups';
@@ -149,6 +151,116 @@ if ($action === 'verify_pin') {
 if ($action === 'logout_pin') {
     setPinAuthCookie('', $isHttps, -3600);
     echo json_encode(['ok' => true], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+// ==================== PUBLIC EMAIL TRACKING PIXEL & CLICK REDIRECT (CHẠY TRÊN GMAIL KHÁCH) ====================
+function readEmailTrackStatePhp($trackFile) {
+    if (file_exists($trackFile)) {
+        $dec = json_decode((string)@file_get_contents($trackFile), true);
+        if (is_array($dec)) {
+            if (!isset($dec['revision'])) $dec['revision'] = 1;
+            if (!isset($dec['messages']) || !is_array($dec['messages'])) $dec['messages'] = [];
+            if (!isset($dec['events']) || !is_array($dec['events'])) $dec['events'] = [];
+            return $dec;
+        }
+    }
+    return ['revision' => 1, 'messages' => [], 'events' => []];
+}
+
+function writeEmailTrackStatePhp($trackFile, $st) {
+    $fp = @fopen($trackFile, 'c+');
+    if (!$fp) {
+        @file_put_contents($trackFile, json_encode($st, JSON_UNESCAPED_UNICODE));
+        return;
+    }
+    @flock($fp, LOCK_EX);
+    ftruncate($fp, 0);
+    rewind($fp);
+    fwrite($fp, json_encode($st, JSON_UNESCAPED_UNICODE));
+    fflush($fp);
+    @flock($fp, LOCK_UN);
+    fclose($fp);
+}
+
+if ($action === 'mail_track_open') {
+    $tid = isset($_GET['tid']) ? preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$_GET['tid']) : '';
+    if ($tid !== '') {
+        $st = readEmailTrackStatePhp($emailTrackFile);
+        if (isset($st['messages'][$tid]) && is_array($st['messages'][$tid])) {
+            $msg = &$st['messages'][$tid];
+            $sentTs = !empty($msg['sentAt']) ? strtotime((string)$msg['sentAt']) : 0;
+            if ($sentTs <= 0 || (time() - $sentTs) >= 3) {
+                $nowIso = gmdate('c');
+                $msg['openCount'] = (int)($msg['openCount'] ?? 0) + 1;
+                if (empty($msg['firstOpenedAt'])) $msg['firstOpenedAt'] = $nowIso;
+                $msg['lastOpenedAt'] = $nowIso;
+                $st['revision'] = (int)($st['revision'] ?? 1) + 1;
+                $st['events'][] = [
+                    'rev'       => $st['revision'],
+                    'type'      => 'open',
+                    'tid'       => $tid,
+                    'leadId'    => (string)($msg['leadId'] ?? ''),
+                    'salonName' => (string)($msg['salonName'] ?? ''),
+                    'to'        => (string)($msg['to'] ?? ''),
+                    'subject'   => (string)($msg['subject'] ?? ''),
+                    'openCount' => $msg['openCount'],
+                    'at'        => $nowIso
+                ];
+                if (count($st['events']) > 220) {
+                    $st['events'] = array_slice($st['events'], -220);
+                }
+                writeEmailTrackStatePhp($emailTrackFile, $st);
+            }
+        }
+    }
+    header('Content-Type: image/gif');
+    header('Cache-Control: no-cache, no-store, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
+    echo base64_decode('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7');
+    exit;
+}
+
+if ($action === 'mail_track_click') {
+    $tid = isset($_GET['tid']) ? preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$_GET['tid']) : '';
+    $lid = isset($_GET['lid']) ? preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$_GET['lid']) : '';
+    $targetUrl = '';
+    if ($tid !== '' && $lid !== '') {
+        $st = readEmailTrackStatePhp($emailTrackFile);
+        if (isset($st['messages'][$tid]['links'][$lid])) {
+            $targetUrl = (string)$st['messages'][$tid]['links'][$lid];
+            $msg = &$st['messages'][$tid];
+            $nowIso = gmdate('c');
+            $msg['clickCount'] = (int)($msg['clickCount'] ?? 0) + 1;
+            if (empty($msg['firstClickedAt'])) $msg['firstClickedAt'] = $nowIso;
+            $msg['lastClickedAt'] = $nowIso;
+            $msg['lastClickedUrl'] = $targetUrl;
+            $st['revision'] = (int)($st['revision'] ?? 1) + 1;
+            $st['events'][] = [
+                'rev'        => $st['revision'],
+                'type'       => 'click',
+                'tid'        => $tid,
+                'leadId'     => (string)($msg['leadId'] ?? ''),
+                'salonName'  => (string)($msg['salonName'] ?? ''),
+                'to'         => (string)($msg['to'] ?? ''),
+                'subject'    => (string)($msg['subject'] ?? ''),
+                'url'        => $targetUrl,
+                'clickCount' => $msg['clickCount'],
+                'at'         => $nowIso
+            ];
+            if (count($st['events']) > 220) {
+                $st['events'] = array_slice($st['events'], -220);
+            }
+            writeEmailTrackStatePhp($emailTrackFile, $st);
+        }
+    }
+    if ($targetUrl !== '' && preg_match('/^https?:\/\//i', $targetUrl)) {
+        header('Location: ' . $targetUrl, true, 302);
+        exit;
+    }
+    http_response_code(404);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo 'Link không tồn tại hoặc đã hết hạn.';
     exit;
 }
 
@@ -752,6 +864,23 @@ function sendHostingerSmtpPhp($payload, $smtpFile) {
         $textBody = strip_tags(preg_replace('/<br\s*\/?>|<\/p>|<\/div>/i', "\r\n", $htmlProcessed));
     }
 
+    global $emailTrackFile, $publicUrl;
+    $trackId = 'trk_' . time() . '_' . substr(md5(uniqid((string)mt_rand(), true)), 0, 8);
+    $trackApiBase = rtrim((string)$publicUrl, '/') . '/api.php';
+    $linksMap = [];
+    $lIdx = 0;
+    $htmlTracked = preg_replace_callback('/(<a\b[^>]*?\bhref\s*=\s*")((?:https?:\/\/)[^"]+)(")/i', function ($m) use (&$linksMap, &$lIdx, $trackApiBase, $trackId) {
+        $origUrl = html_entity_decode($m[2], ENT_QUOTES, 'UTF-8');
+        if (stripos($origUrl, 'mail_track_') !== false) return $m[0];
+        $lIdx++;
+        $lid = 'L' . $lIdx;
+        $linksMap[$lid] = $origUrl;
+        $redir = $trackApiBase . '?action=mail_track_click&tid=' . rawurlencode($trackId) . '&lid=' . rawurlencode($lid);
+        return $m[1] . htmlspecialchars($redir, ENT_QUOTES, 'UTF-8') . $m[3];
+    }, $htmlProcessed);
+    $pixelTag = '<img src="' . htmlspecialchars($trackApiBase . '?action=mail_track_open&tid=' . rawurlencode($trackId), ENT_QUOTES, 'UTF-8') . '" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;opacity:0;" />';
+    $htmlForCustomer = $htmlTracked . $pixelTag;
+
     $uid = md5(uniqid((string)mt_rand(), true));
     $bndMixed = "=_SM_Mixed_$uid";
     $bndRel = "=_SM_Related_$uid";
@@ -785,18 +914,18 @@ function sendHostingerSmtpPhp($payload, $smtpFile) {
     $mime .= "--$bndAlt\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n";
     $mime .= rtrim(chunk_split(base64_encode($textBody), 76, "\r\n")) . "\r\n\r\n";
 
-    $wrappedHtml = '<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.55;color:#111827;">' . $htmlProcessed . '</body></html>';
-    $mime .= "--$bndAlt\r\nContent-Type: text/html; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n";
-    $mime .= rtrim(chunk_split(base64_encode($wrappedHtml), 76, "\r\n")) . "\r\n\r\n";
-    $mime .= "--$bndAlt--\r\n";
+    $wrappedHtmlCustomer = '<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.55;color:#111827;">' . $htmlForCustomer . '</body></html>';
+    $wrappedHtmlClean    = '<!DOCTYPE html><html><head><meta charset="UTF-8"></head><body style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.55;color:#111827;">' . $htmlProcessed . '</body></html>';
 
+    $mimePrefix = $mime;
+    $mimeSuffix = "\r\n--$bndAlt--\r\n";
     foreach ($inlineParts as $inl) {
-        $mime .= "--$bndRel\r\nContent-Type: {$inl['mimeType']}; name=\"{$inl['filename']}\"\r\n";
-        $mime .= "Content-Transfer-Encoding: base64\r\nContent-ID: <{$inl['cid']}>\r\n";
-        $mime .= "Content-Disposition: inline; filename=\"{$inl['filename']}\"\r\n\r\n";
-        $mime .= rtrim(chunk_split($inl['base64'], 76, "\r\n")) . "\r\n\r\n";
+        $mimeSuffix .= "--$bndRel\r\nContent-Type: {$inl['mimeType']}; name=\"{$inl['filename']}\"\r\n";
+        $mimeSuffix .= "Content-Transfer-Encoding: base64\r\nContent-ID: <{$inl['cid']}>\r\n";
+        $mimeSuffix .= "Content-Disposition: inline; filename=\"{$inl['filename']}\"\r\n\r\n";
+        $mimeSuffix .= rtrim(chunk_split($inl['base64'], 76, "\r\n")) . "\r\n\r\n";
     }
-    $mime .= "--$bndRel--\r\n";
+    $mimeSuffix .= "--$bndRel--\r\n";
 
     if (!empty($payload['attachments']) && is_array($payload['attachments'])) {
         foreach ($payload['attachments'] as $att) {
@@ -806,12 +935,16 @@ function sendHostingerSmtpPhp($payload, $smtpFile) {
             if ($rawB64 === '') continue;
             $fn = !empty($att['filename']) ? preg_replace('/["\r\n]/', '', (string)$att['filename']) : 'Invoice.pdf';
             $ct = !empty($att['contentType']) ? (string)$att['contentType'] : 'application/pdf';
-            $mime .= "--$bndMixed\r\nContent-Type: $ct; name=\"$fn\"\r\nContent-Transfer-Encoding: base64\r\n";
-            $mime .= "Content-Disposition: attachment; filename=\"$fn\"\r\n\r\n";
-            $mime .= rtrim(chunk_split($rawB64, 76, "\r\n")) . "\r\n\r\n";
+            $mimeSuffix .= "--$bndMixed\r\nContent-Type: $ct; name=\"$fn\"\r\nContent-Transfer-Encoding: base64\r\n";
+            $mimeSuffix .= "Content-Disposition: attachment; filename=\"$fn\"\r\n\r\n";
+            $mimeSuffix .= rtrim(chunk_split($rawB64, 76, "\r\n")) . "\r\n\r\n";
         }
     }
-    $mime .= "--$bndMixed--\r\n";
+    $mimeSuffix .= "--$bndMixed--\r\n";
+
+    $htmlHdr = "--$bndAlt\r\nContent-Type: text/html; charset=\"UTF-8\"\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+    $mimeCustomer = $mimePrefix . $htmlHdr . rtrim(chunk_split(base64_encode($wrappedHtmlCustomer), 76, "\r\n")) . "\r\n" . $mimeSuffix;
+    $mime         = $mimePrefix . $htmlHdr . rtrim(chunk_split(base64_encode($wrappedHtmlClean), 76, "\r\n")) . "\r\n" . $mimeSuffix;
 
     $fp = @stream_socket_client('ssl://' . $cfg['host'] . ':' . (int)$cfg['port'], $errno, $errstr, 20);
     if (!$fp) return ['ok' => false, 'error' => "Không thể kết nối SMTP Hostinger: $errstr ($errno)"];
@@ -846,13 +979,38 @@ function sendHostingerSmtpPhp($payload, $smtpFile) {
     $dt = smtpReadResp($fp);
     if ($dt['code'] !== 354) { fclose($fp); return ['ok' => false, 'error' => 'SMTP DATA lỗi: ' . $dt['text']]; }
 
-    $dotStuffed = preg_replace('/^\./m', '..', $mime);
+    $dotStuffed = preg_replace('/^\./m', '..', $mimeCustomer);
     fwrite($fp, $dotStuffed . "\r\n.\r\n");
     $q = smtpReadResp($fp);
     fwrite($fp, "QUIT\r\n");
     fclose($fp);
 
     if ($q['code'] !== 250) return ['ok' => false, 'error' => 'Gửi thư thất bại: ' . $q['text']];
+
+    if (!empty($emailTrackFile)) {
+        $tState = readEmailTrackStatePhp($emailTrackFile);
+        $tState['revision'] = (int)($tState['revision'] ?? 1) + 1;
+        $tState['messages'][$trackId] = [
+            'trackId'        => $trackId,
+            'leadId'         => (string)($payload['leadId'] ?? ''),
+            'salonName'      => (string)($payload['salonName'] ?? ''),
+            'to'             => implode(', ', $toList),
+            'subject'        => $subject,
+            'by'             => (string)($payload['by'] ?? 'Sale'),
+            'sentAt'         => gmdate('c'),
+            'openCount'      => 0,
+            'firstOpenedAt'  => '',
+            'lastOpenedAt'   => '',
+            'clickCount'     => 0,
+            'firstClickedAt' => '',
+            'lastClickedAt'  => '',
+            'links'          => $linksMap
+        ];
+        if (count($tState['messages']) > 400) {
+            $tState['messages'] = array_slice($tState['messages'], -400, null, true);
+        }
+        writeEmailTrackStatePhp($emailTrackFile, $tState);
+    }
 
     $savedToSent = false;
     $imapFp = @stream_socket_client('ssl://imap.hostinger.com:993', $ie, $is, 10);
@@ -885,7 +1043,7 @@ function sendHostingerSmtpPhp($payload, $smtpFile) {
         @fclose($imapFp);
     }
 
-    return ['ok' => true, 'fromEmail' => $cfg['fromEmail'], 'recipients' => $toList, 'queuedInfo' => $q['text'], 'savedToSent' => $savedToSent];
+    return ['ok' => true, 'fromEmail' => $cfg['fromEmail'], 'recipients' => $toList, 'queuedInfo' => $q['text'], 'savedToSent' => $savedToSent, 'trackId' => $trackId, 'trackedLinks' => count($linksMap)];
 }
 
 // ==================== 7. ĐỊNH TUYẾN CÁC ACTION API ====================
@@ -1291,6 +1449,173 @@ if ($action === 'mail_inbox') {
     @fwrite($fp, "M4 LOGOUT\r\n");
     @fclose($fp);
     echo json_encode(['ok' => true, 'folder' => $fld, 'total' => $exists, 'emails' => $emails], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'mail_read_body') {
+    $mCfg = readSmtpConfig($smtpFile);
+    if (empty($mCfg['pass'])) {
+        echo json_encode(['ok' => false, 'error' => 'Chưa cấu hình mật khẩu Email công ty.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $fld = (isset($_GET['folder']) && ($_GET['folder'] === 'Sent' || $_GET['folder'] === 'INBOX.Sent')) ? 'INBOX.Sent' : 'INBOX';
+    $seq = isset($_GET['seq']) ? max(1, (int)$_GET['seq']) : 0;
+    if ($seq <= 0) {
+        echo json_encode(['ok' => false, 'error' => 'Số thứ tự thư không hợp lệ.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $fp = @stream_socket_client('ssl://imap.hostinger.com:993', $errno, $errstr, 12);
+    if (!$fp) {
+        echo json_encode(['ok' => false, 'error' => "Lỗi kết nối IMAP: $errstr"], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    stream_set_timeout($fp, 12);
+    @fgets($fp, 1024);
+    $qU = '"' . addcslashes($mCfg['user'], '\\"') . '"';
+    $qP = '"' . addcslashes($mCfg['pass'], '\\"') . '"';
+    fwrite($fp, "R1 LOGIN $qU $qP\r\n");
+    $ok = false;
+    while (!feof($fp)) {
+        $ln = fgets($fp, 1024);
+        if ($ln === false || preg_match('/^R1 (NO|BAD)/', $ln)) break;
+        if (preg_match('/^R1 OK/', $ln)) { $ok = true; break; }
+    }
+    $rawBody = '';
+    if ($ok) {
+        fwrite($fp, "R2 EXAMINE \"$fld\"\r\n");
+        while (!feof($fp)) {
+            $ln = fgets($fp, 1024);
+            if ($ln === false || preg_match('/^R2 /', $ln)) break;
+        }
+        fwrite($fp, "R3 FETCH $seq (BODY.PEEK[TEXT])\r\n");
+        $collecting = false;
+        while (!feof($fp)) {
+            $ln = fgets($fp, 4096);
+            if ($ln === false || preg_match('/^R3 (OK|NO|BAD)/', $ln)) break;
+            if (!$collecting && preg_match('/BODY\[TEXT\]\s*\{\d+\}/i', $ln)) {
+                $collecting = true;
+                continue;
+            }
+            if ($collecting) {
+                $rawBody .= $ln;
+            }
+        }
+    }
+    @fwrite($fp, "R4 LOGOUT\r\n");
+    @fclose($fp);
+
+    $rawBody = preg_replace('/\)\s*$/', '', $rawBody);
+    $cleanText = $rawBody;
+    if (preg_match('/Content-Transfer-Encoding:\s*base64\s*\r?\n\r?\n([A-Za-z0-9+\/=\r\n]+)/i', $rawBody, $bm)) {
+        $dec = base64_decode(preg_replace('/\s+/', '', $bm[1]));
+        if ($dec !== false && $dec !== '') $cleanText = $dec;
+    } elseif (stripos($rawBody, 'quoted-printable') !== false || preg_match('/=[0-9A-F]{2}/', $rawBody)) {
+        $cleanText = quoted_printable_decode($rawBody);
+    }
+    $cleanText = preg_replace('/^--[^\r\n]+[\r\n]+(?:Content-[^\r\n]+[\r\n]+)+/m', '', $cleanText);
+    $plainView = trim(html_entity_decode(strip_tags(preg_replace('/<br\s*\/?>|<\/p>|<\/div>/i', "\n", $cleanText)), ENT_QUOTES, 'UTF-8'));
+    echo json_encode([
+        'ok'       => true,
+        'seq'      => $seq,
+        'folder'   => $fld,
+        'bodyText' => mb_substr($plainView !== '' ? $plainView : trim(strip_tags($rawBody)), 0, 12000)
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'mail_tracking_feed') {
+    $st = readEmailTrackStatePhp($emailTrackFile);
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+        $op = (string)($in['op'] ?? '');
+        if ($op === 'simulate_event') {
+            $evType = (($in['eventType'] ?? 'open') === 'click') ? 'click' : 'open';
+            $tid = !empty($in['tid']) ? preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$in['tid']) : ('trk_sim_' . time());
+            $nowIso = gmdate('c');
+            if (!isset($st['messages'][$tid])) {
+                $st['messages'][$tid] = [
+                    'trackId'    => $tid,
+                    'leadId'     => (string)($in['leadId'] ?? ''),
+                    'salonName'  => (string)($in['salonName'] ?? 'Tiệm Nail Khách Hàng'),
+                    'to'         => (string)($in['to'] ?? 'owner@nailsalon.com'),
+                    'subject'    => (string)($in['subject'] ?? 'Bảng giá & Hóa đơn Simple Marketing US'),
+                    'by'         => (string)($in['by'] ?? 'Leon'),
+                    'sentAt'     => $nowIso,
+                    'openCount'  => 0,
+                    'clickCount' => 0,
+                    'links'      => []
+                ];
+            }
+            $msg = &$st['messages'][$tid];
+            if ($evType === 'click') {
+                $msg['clickCount'] = (int)($msg['clickCount'] ?? 0) + 1;
+                $msg['lastClickedAt'] = $nowIso;
+            } else {
+                $msg['openCount'] = (int)($msg['openCount'] ?? 0) + 1;
+                $msg['lastOpenedAt'] = $nowIso;
+            }
+            $st['revision'] = (int)($st['revision'] ?? 1) + 1;
+            $st['events'][] = [
+                'rev'        => $st['revision'],
+                'type'       => $evType,
+                'tid'        => $tid,
+                'leadId'     => (string)($msg['leadId'] ?? ''),
+                'salonName'  => (string)($msg['salonName'] ?? ''),
+                'to'         => (string)($msg['to'] ?? ''),
+                'subject'    => (string)($msg['subject'] ?? ''),
+                'url'        => (string)($in['url'] ?? 'https://simplemarketingus.com/invoice'),
+                'openCount'  => (int)($msg['openCount'] ?? 0),
+                'clickCount' => (int)($msg['clickCount'] ?? 0),
+                'at'         => $nowIso
+            ];
+            writeEmailTrackStatePhp($emailTrackFile, $st);
+            echo json_encode(['ok' => true, 'revision' => $st['revision']], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+    }
+    $since = isset($_GET['since']) ? (int)$_GET['since'] : 0;
+    $newEvents = array_values(array_filter($st['events'], function ($ev) use ($since) {
+        return (int)($ev['rev'] ?? 0) > $since;
+    }));
+    $msgsList = array_reverse(array_values($st['messages']));
+    echo json_encode([
+        'ok'       => true,
+        'revision' => (int)$st['revision'],
+        'events'   => $newEvents,
+        'messages' => array_slice($msgsList, 0, 100)
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'commission_settings') {
+    $defComm = [
+        'defaultRatePct'    => 10,
+        'monthlyGoalUsd'    => 1000,
+        'repRates'          => new stdClass(),
+        'manualAdjustments' => [],
+        'updatedAt'         => gmdate('c')
+    ];
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $in = json_decode((string)file_get_contents('php://input'), true);
+        if (is_array($in)) {
+            $saveObj = [
+                'defaultRatePct'    => isset($in['defaultRatePct']) ? max(0, min(100, (float)$in['defaultRatePct'])) : 10,
+                'monthlyGoalUsd'    => isset($in['monthlyGoalUsd']) ? max(0, (float)$in['monthlyGoalUsd']) : 1000,
+                'repRates'          => (isset($in['repRates']) && is_array($in['repRates']) && !empty($in['repRates'])) ? $in['repRates'] : new stdClass(),
+                'manualAdjustments' => (isset($in['manualAdjustments']) && is_array($in['manualAdjustments'])) ? array_values($in['manualAdjustments']) : [],
+                'updatedAt'         => gmdate('c')
+            ];
+            @file_put_contents($commCfgFile, json_encode($saveObj, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+            echo json_encode(['ok' => true, 'settings' => $saveObj], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+    }
+    $curComm = $defComm;
+    if (file_exists($commCfgFile)) {
+        $dec = json_decode((string)@file_get_contents($commCfgFile), true);
+        if (is_array($dec)) $curComm = array_merge($curComm, $dec);
+    }
+    echo json_encode(['ok' => true, 'settings' => $curComm], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
