@@ -1,5 +1,5 @@
 {
-    "buildId":  "20270101-073817",
-    "updatedAt":  "2027-01-01T07:38:18.2200975+07:00",
-    "notes":  "Real-Time Customer Email Reply Push Notifications (OS Web Push + Pinned Card + Unread Badge + 1-Click Reply)"
+    "buildId":  "20270101-074448",
+    "updatedAt":  "2027-01-01T07:44:48.5608505+07:00",
+    "notes":  "Fix RingCentral SMS Deep Link URI (rcapp://r/sms?type=new + rcmobile/Web fallback modes)"
 }
