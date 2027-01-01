@@ -680,7 +680,7 @@ if ($action === 'ai_analyze_reviews' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $rawText = '';
     $usedModel = '';
-    foreach (['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-pro'] as $mCand) {
+    foreach (['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $mCand) {
         $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCand . ':generateContent?key=' . urlencode($useKey));
         curl_setopt_array($ch, [
             CURLOPT_POST           => true,
@@ -784,7 +784,7 @@ if ($action === 'ai_quick_salon_eval' && $_SERVER['REQUEST_METHOD'] === 'POST') 
     $rawText = '';
     $usedModel = '';
     $sources = [];
-    foreach (['gemini-2.5-flash', 'gemini-2.0-flash'] as $mCand) {
+    foreach (['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $mCand) {
         $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCand . ':generateContent?key=' . urlencode($useKey));
         curl_setopt_array($ch, [
             CURLOPT_POST           => true,
@@ -909,7 +909,7 @@ if ($action === 'ai_salon_competitor_audit' && $_SERVER['REQUEST_METHOD'] === 'P
     $rawText = '';
     $usedModel = '';
     $sources = [];
-    foreach (['gemini-2.5-flash', 'gemini-2.0-flash'] as $mCand) {
+    foreach (['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $mCand) {
         $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCand . ':generateContent?key=' . urlencode($useKey));
         curl_setopt_array($ch, [
             CURLOPT_POST           => true,
@@ -2574,17 +2574,51 @@ if ($action === 'ai_config') {
         $dec = json_decode((string)@file_get_contents($aiCfgFile), true);
         if (is_array($dec)) $cur = array_merge($cur, $dec);
     }
+    $doVerify = false;
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $in = json_decode((string)file_get_contents('php://input'), true);
         if (is_array($in)) {
             if (!empty($in['provider'])) $cur['provider'] = (string)$in['provider'];
             if (!empty($in['apiKey'])) $cur['apiKey'] = trim((string)$in['apiKey']);
+            if (!empty($in['verify'])) $doVerify = true;
             @file_put_contents($aiCfgFile, json_encode($cur, JSON_UNESCAPED_UNICODE));
         }
     }
     $k = (string)$cur['apiKey'];
+    $verifiedOk = false;
+    $bestModel = '';
+    $verifyErr = '';
+    if ($doVerify && $k !== '' && function_exists('curl_init')) {
+        $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=' . urlencode($k));
+        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 12]);
+        $rawList = curl_exec($ch);
+        $codeList = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        $mDec = json_decode((string)$rawList, true);
+        if ($codeList >= 200 && $codeList < 300 && !empty($mDec['models']) && is_array($mDec['models'])) {
+            $verifiedOk = true;
+            $avail = [];
+            foreach ($mDec['models'] as $mo) {
+                if (!empty($mo['name'])) $avail[] = str_replace('models/', '', (string)$mo['name']);
+            }
+            foreach (['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $pref) {
+                if (in_array($pref, $avail, true)) { $bestModel = $pref; break; }
+            }
+            if ($bestModel === '' && !empty($avail)) $bestModel = $avail[0];
+        } else {
+            $verifyErr = !empty($mDec['error']['message']) ? (string)$mDec['error']['message'] : ('HTTP ' . $codeList);
+        }
+    }
     $masked = strlen($k) > 8 ? (substr($k, 0, 4) . '...' . substr($k, -4)) : ($k !== '' ? '****' : '');
-    echo json_encode(['ok' => true, 'provider' => $cur['provider'], 'hasServerKey' => ($k !== ''), 'maskedKey' => $masked], JSON_UNESCAPED_UNICODE);
+    echo json_encode([
+        'ok'           => true,
+        'provider'     => $cur['provider'],
+        'hasServerKey' => ($k !== ''),
+        'maskedKey'    => $masked,
+        'verified'     => $verifiedOk,
+        'bestModel'    => $bestModel,
+        'verifyError'  => $verifyErr
+    ], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
@@ -2610,7 +2644,7 @@ if ($action === 'ai_extract' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     ];
     $extText = '';
     $usedM = '';
-    foreach (['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $mName) {
+    foreach (['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $mName) {
         $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mName . ':generateContent?key=' . urlencode($useKey));
         curl_setopt_array($ch, [
             CURLOPT_POST           => true,
@@ -2787,7 +2821,7 @@ if ($action === 'ai_call_analyze' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $rawText = '';
     $usedModel = '';
-    foreach (['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-pro'] as $mCandidate) {
+    foreach (['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $mCandidate) {
         $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCandidate . ':generateContent?key=' . urlencode($useKey));
         curl_setopt_array($ch, [
             CURLOPT_POST           => true,
@@ -2855,7 +2889,7 @@ if ($action === 'ai_chat' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
         if (empty($contents)) $contents[] = ['role' => 'user', 'parts' => [['text' => 'Xin chào']]];
-        foreach (['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $mCandidate) {
+        foreach (['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $mCandidate) {
             $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCandidate . ':generateContent?key=' . urlencode($useKey));
             curl_setopt_array($ch, [
                 CURLOPT_POST           => true,
