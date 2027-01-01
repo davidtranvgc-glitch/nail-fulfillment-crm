@@ -712,6 +712,125 @@ if ($action === 'ai_analyze_reviews' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     exit;
 }
 
+if ($action === 'ai_quick_salon_eval' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+    $cur = ['provider' => 'gemini_ultra', 'apiKey' => ''];
+    if (file_exists($aiCfgFile)) {
+        $dec = json_decode((string)@file_get_contents($aiCfgFile), true);
+        if (is_array($dec)) $cur = array_merge($cur, $dec);
+    }
+    $useKey = !empty($in['apiKey']) ? trim((string)$in['apiKey']) : (string)$cur['apiKey'];
+    $isGemKey = ($useKey !== '') && strpos($useKey, 'sk-') !== 0 && strpos($useKey, 'gsk_') !== 0;
+    if (!$isGemKey || !function_exists('curl_init')) {
+        echo json_encode(['ok' => false, 'noKey' => true], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    $query       = trim((string)($in['query'] ?? ''));
+    $salonName   = trim((string)($in['salonName'] ?? $query));
+    $zip         = trim((string)($in['zip'] ?? ''));
+    $city        = trim((string)($in['city'] ?? ''));
+    $stateCode   = trim((string)($in['stateCode'] ?? ''));
+    $manualRat   = isset($in['rating']) && $in['rating'] !== '' ? (float)$in['rating'] : 0;
+    $manualRev   = isset($in['reviewCount']) && $in['reviewCount'] !== '' ? (int)$in['reviewCount'] : 0;
+    $rawReviews  = mb_substr((string)($in['rawReviewsText'] ?? ''), 0, 50000);
+
+    $locStr = trim(implode(', ', array_filter([$city, $stateCode])) . ($zip !== '' ? " {$zip}" : ''));
+    $extraCtx = '';
+    if ($manualRat > 0 || $manualRev > 0) {
+        $extraCtx .= "\nSố liệu Sale vừa đối chiếu trực tiếp từ Google Maps: {$manualRat}★, {$manualRev} reviews.";
+    }
+    if ($rawReviews !== '') {
+        $extraCtx .= "\nReviews thực tế Sale vừa dán từ Google Maps:\n" . $rawReviews;
+    }
+
+    $prompt = "Bạn là Chuyên gia Kiểm toán Google Maps & Marketing Tiệm Nail tại Mỹ (Simple Marketing US).\n"
+        . "Hãy dùng Google Search tìm thông tin THỰC TẾ MỚI NHẤT về tiệm Nail: \"{$salonName}\"" . ($locStr !== '' ? " tại khu vực {$locStr}" : '') . " (truy vấn gốc: \"{$query}\").\n"
+        . "Tìm điểm sao Google/Yelp, số lượng reviews, địa chỉ, số điện thoại tiệm, website, các lời khen (điểm mạnh) và lời phàn nàn (điểm yếu) nổi bật của khách hàng về tiệm này, cùng mặt bằng cạnh tranh trong mã ZIP {$zip}."
+        . $extraCtx . "\n\n"
+        . "BẮT BUỘC trả về DUY NHẤT 1 khối JSON hợp lệ (không thêm chữ thừa ngoài JSON) theo đúng cấu trúc:\n"
+        . "{\n"
+        . "  \"foundOnline\": true,\n"
+        . "  \"verifiedSalonName\": \"Tên chính xác của tiệm tìm được\",\n"
+        . "  \"address\": \"Địa chỉ thực tế (hoặc chuỗi rỗng nếu không rõ)\",\n"
+        . "  \"phone\": \"Số điện thoại tiệm (hoặc chuỗi rỗng nếu không rõ)\",\n"
+        . "  \"websiteUrl\": \"Link website thực tế (hoặc chuỗi rỗng nếu chưa có)\",\n"
+        . "  \"hasWebsite\": false,\n"
+        . "  \"rating\": 4.3,\n"
+        . "  \"reviewCount\": 85,\n"
+        . "  \"competitorAvgReviews\": 220,\n"
+        . "  \"priceLevel\": \"$$\",\n"
+        . "  \"healthScore\": 62,\n"
+        . "  \"missedClientsPerMonth\": 38,\n"
+        . "  \"opportunityLevel\": \"Rất Cao 🔥\",\n"
+        . "  \"sentiment\": {\"positivePct\": 74, \"neutralPct\": 10, \"negativePct\": 16},\n"
+        . "  \"executiveSummaryVi\": \"Tóm tắt sắc bén 2-3 câu bằng Tiếng Việt về tình trạng Google Maps, review và cơ hội chốt tiệm này\",\n"
+        . "  \"strengths\": [{\"title\": \"Điểm mạnh cụ thể\", \"evidence\": \"Bằng chứng ngắn từ review/thông tin tìm được\"}],\n"
+        . "  \"weaknesses\": [{\"title\": \"Điểm yếu / lỗ hổng mất khách\", \"evidence\": \"Bằng chứng thực tế\", \"fixSuggestion\": \"Giải pháp cụ thể của Simple Marketing US\"}],\n"
+        . "  \"recommendedPackage\": {\"name\": \"CHỈ CHỌN 1 trong 6 gói thật của Simple Marketing US: 'Gói Tăng 50 Google Reviews 5★ (149 USD)', 'Gói Tăng 100 Google Reviews 5★ + Local SEO (279 USD)', 'Gói Marketing Tổng Thể 3 Tháng (397 USD)', 'Thiết Kế Website & Local SEO (499 USD)', 'Gói Combo 6 Tháng + Ello POS (749 USD)', hoặc 'Gói VIP 12 Tháng + Ello POS (1,399 USD)'\", \"priceUsd\": 397, \"reason\": \"Lý do ngắn gọn\"},\n"
+        . "  \"coldCallHookVi\": \"Câu mở lời gọi Cold Call tự nhiên 15 giây bằng tiếng Việt gọi thẳng tên tiệm & khu vực\",\n"
+        . "  \"smsPitchVi\": \"Tin nhắn SMS ngắn 2-3 câu cá nhân hóa gửi RingCentral\"\n"
+        . "}";
+
+    $body = [
+        'contents' => [['role' => 'user', 'parts' => [['text' => $prompt]]]],
+        'tools'    => [['google_search' => new stdClass()]],
+        'generationConfig' => [
+            'temperature'     => 0.2,
+            'maxOutputTokens' => 4096
+        ]
+    ];
+
+    $rawText = '';
+    $usedModel = '';
+    $sources = [];
+    foreach (['gemini-2.5-flash', 'gemini-2.0-flash'] as $mCand) {
+        $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCand . ':generateContent?key=' . urlencode($useKey));
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+            CURLOPT_POSTFIELDS     => json_encode($body),
+            CURLOPT_TIMEOUT        => 40
+        ]);
+        $respRaw = curl_exec($ch);
+        curl_close($ch);
+        $dec = json_decode((string)$respRaw, true);
+        if (!empty($dec['candidates'][0]['content']['parts'])) {
+            foreach ($dec['candidates'][0]['content']['parts'] as $p) {
+                if (empty($p['thought'])) $rawText .= ($p['text'] ?? '');
+            }
+            if (!empty($dec['candidates'][0]['groundingMetadata']['groundingChunks']) && is_array($dec['candidates'][0]['groundingMetadata']['groundingChunks'])) {
+                foreach ($dec['candidates'][0]['groundingMetadata']['groundingChunks'] as $gc) {
+                    if (!empty($gc['web']['uri'])) {
+                        $sources[] = [
+                            'title' => (string)($gc['web']['title'] ?? 'Google Search Source'),
+                            'url'   => (string)$gc['web']['uri']
+                        ];
+                    }
+                }
+            }
+            if (trim($rawText) !== '') { $usedModel = $mCand; break; }
+        }
+    }
+
+    $cleanJson = preg_replace('/^```(?:json)?\s*|\s*```$/m', '', trim($rawText));
+    $parsed = json_decode((string)$cleanJson, true);
+    if (!is_array($parsed) && preg_match('/\{[\s\S]*\}/', (string)$rawText, $jm)) {
+        $parsed = json_decode($jm[0], true);
+    }
+    if (is_array($parsed)) {
+        $parsed['sources'] = array_slice($sources, 0, 5);
+    }
+    echo json_encode([
+        'ok'        => is_array($parsed),
+        'eval'      => is_array($parsed) ? $parsed : null,
+        'modelUsed' => $usedModel,
+        'grounded'  => !empty($sources)
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 if ($action === 'salon_audits') {
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
