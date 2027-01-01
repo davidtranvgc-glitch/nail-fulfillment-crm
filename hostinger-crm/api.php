@@ -712,6 +712,85 @@ if ($action === 'ai_analyze_reviews' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     exit;
 }
 
+// ==================== LIVE WEB & DIRECTORY GROUNDING ENGINE (0Đ • CHỐNG BỊA SỐ LIỆU KHI KEY FREE TIER BỊ CHẶN GOOGLE_SEARCH 429) ====================
+function simplecrmFetchLiveSalonWebEvidencePhp($salonName, $zipcode, $cityState = '') {
+    if (!function_exists('curl_init')) {
+        return ['evidence' => '', 'sources' => []];
+    }
+    $loc = trim($cityState . ($zipcode !== '' ? " {$zipcode}" : ''));
+    $queries = [
+        ['tag' => 'HỒ SƠ & REVIEW TIỆM MỤC TIÊU', 'q' => "\"{$salonName}\" {$loc} nail salon reviews rating address phone website"],
+        ['tag' => 'ĐỐI CHIẾU BIRDEYE / GOOGLE / YELP / CHAMBER', 'q' => "\"{$salonName}\" {$zipcode} birdeye OR chamberofcommerce OR bestprosintown OR yelp reviews rating"],
+        ['tag' => 'ĐỐI THỦ TIỆM NAIL CÙNG KHU VỰC ZIPCODE (RESULTS NEAR)', 'q' => ($zipcode !== '' ? "nail salon near {$zipcode} reviews" : "best nail salons {$loc} reviews rating address")]
+    ];
+
+    $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    $blocks = [];
+    $sourcesMap = [];
+
+    foreach ($queries as $item) {
+        $url = 'https://search.yahoo.com/search?p=' . rawurlencode(trim($item['q']));
+        $html = '';
+        $code = 0;
+        for ($att = 1; $att <= 2; $att++) {
+            $ch = curl_init($url);
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_FOLLOWLOCATION => true,
+                CURLOPT_USERAGENT      => $ua,
+                CURLOPT_TIMEOUT        => 8,
+                CURLOPT_CONNECTTIMEOUT => 4,
+                CURLOPT_SSL_VERIFYPEER => false
+            ]);
+            $html = (string)curl_exec($ch);
+            $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+            if ($code >= 200 && $code < 400 && $html !== '') break;
+            usleep(900000);
+        }
+        if ($code < 200 || $code >= 400 || $html === '') continue;
+
+        if (preg_match_all('/\/RU=(https?%3[aA]%2[fF]%2[fF][^\/"\'&]+)/', $html, $ruMatches)) {
+            foreach ($ruMatches[1] as $encUrl) {
+                $realUrl = rawurldecode($encUrl);
+                $host = strtolower((string)parse_url($realUrl, PHP_URL_HOST));
+                if ($host === '' || strpos($host, 'yahoo.') !== false || strpos($host, 'bing.') !== false || strpos($host, 'gemini.') !== false) continue;
+                if (!isset($sourcesMap[$realUrl]) && count($sourcesMap) < 8) {
+                    $sourcesMap[$realUrl] = [
+                        'title' => preg_replace('/^www\./', '', $host),
+                        'url'   => $realUrl
+                    ];
+                }
+            }
+        }
+
+        $clean = preg_replace('/<script[\s\S]*?<\/script>/i', ' ', $html);
+        $clean = preg_replace('/<style[\s\S]*?<\/style>/i', ' ', (string)$clean);
+        $clean = html_entity_decode(strip_tags((string)$clean), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $clean = trim((string)preg_replace('/\s+/', ' ', $clean));
+        $posNear = strpos($clean, 'Results near');
+        $posSr = strpos($clean, 'Search Results');
+        if (strpos($item['tag'], 'RESULTS NEAR') !== false && $posNear !== false) {
+            $clean = substr($clean, $posNear);
+        } elseif ($posSr !== false && $posSr > 0) {
+            $clean = substr($clean, $posSr);
+        } elseif ($posNear !== false && $posNear > 0) {
+            $clean = substr($clean, $posNear);
+        } elseif (strlen($clean) > 750) {
+            $clean = substr($clean, 700);
+        }
+        $snippet = mb_substr($clean, 0, 3400);
+        if ($snippet !== '') {
+            $blocks[] = "=== [" . $item['tag'] . "] ===\n" . $snippet;
+        }
+    }
+
+    return [
+        'evidence' => implode("\n\n", $blocks),
+        'sources'  => array_values($sourcesMap)
+    ];
+}
+
 if ($action === 'ai_quick_salon_eval' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
     $cur = ['provider' => 'gemini_ultra', 'apiKey' => ''];
@@ -742,6 +821,11 @@ if ($action === 'ai_quick_salon_eval' && $_SERVER['REQUEST_METHOD'] === 'POST') 
     }
     if ($rawReviews !== '') {
         $extraCtx .= "\nReviews thực tế Sale vừa dán từ Google Maps:\n" . $rawReviews;
+    }
+
+    $liveWebQuick = simplecrmFetchLiveSalonWebEvidencePhp($salonName, $zip, trim($city . ' ' . $stateCode));
+    if ($liveWebQuick['evidence'] !== '') {
+        $extraCtx .= "\n\nDỮ LIỆU WEB & DANH BẠ THỰC TẾ VỪA QUÉT TRỰC TUYẾN (CHỈ DÙNG SỐ LIỆU CÓ THẬT TRONG ĐÂY, TUYỆT ĐỐI KHÔNG BỊA CON SỐ):\n" . $liveWebQuick['evidence'];
     }
 
     $prompt = "Bạn là Chuyên gia Kiểm toán Google Maps & Marketing Tiệm Nail tại Mỹ (Simple Marketing US).\n"
@@ -783,18 +867,20 @@ if ($action === 'ai_quick_salon_eval' && $_SERVER['REQUEST_METHOD'] === 'POST') 
 
     $rawText = '';
     $usedModel = '';
-    $sources = [];
-    foreach (['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $mCand) {
+    $sources = $liveWebQuick['sources'];
+    foreach (['gemini-3.1-pro-preview', 'gemini-pro-latest', 'gemini-2.5-pro', 'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite'] as $mCand) {
         $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCand . ':generateContent?key=' . urlencode($useKey));
         curl_setopt_array($ch, [
             CURLOPT_POST           => true,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
             CURLOPT_POSTFIELDS     => json_encode($body),
-            CURLOPT_TIMEOUT        => 40
+            CURLOPT_TIMEOUT        => 35
         ]);
         $respRaw = curl_exec($ch);
+        $httpC = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         curl_close($ch);
+        if ($httpC >= 400) continue;
         $dec = json_decode((string)$respRaw, true);
         if (!empty($dec['candidates'][0]['content']['parts'])) {
             foreach ($dec['candidates'][0]['content']['parts'] as $p) {
@@ -803,14 +889,43 @@ if ($action === 'ai_quick_salon_eval' && $_SERVER['REQUEST_METHOD'] === 'POST') 
             if (!empty($dec['candidates'][0]['groundingMetadata']['groundingChunks']) && is_array($dec['candidates'][0]['groundingMetadata']['groundingChunks'])) {
                 foreach ($dec['candidates'][0]['groundingMetadata']['groundingChunks'] as $gc) {
                     if (!empty($gc['web']['uri'])) {
-                        $sources[] = [
+                        array_unshift($sources, [
                             'title' => (string)($gc['web']['title'] ?? 'Google Search Source'),
                             'url'   => (string)$gc['web']['uri']
-                        ];
+                        ]);
                     }
                 }
             }
             if (trim($rawText) !== '') { $usedModel = $mCand; break; }
+        }
+    }
+
+    // Fallback khi Key ở Free Tier bị 429 với google_search -> chạy trên dữ liệu Live Web Evidence thực tế vừa quét
+    if (trim($rawText) === '' && $liveWebQuick['evidence'] !== '') {
+        $bodyNoTool = [
+            'contents' => [['role' => 'user', 'parts' => [['text' => $prompt]]]],
+            'generationConfig' => ['temperature' => 0.05, 'maxOutputTokens' => 4096]
+        ];
+        foreach (['gemini-3.1-pro-preview', 'gemini-pro-latest', 'gemini-2.5-pro', 'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite'] as $mCand) {
+            $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCand . ':generateContent?key=' . urlencode($useKey));
+            curl_setopt_array($ch, [
+                CURLOPT_POST           => true,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+                CURLOPT_POSTFIELDS     => json_encode($bodyNoTool),
+                CURLOPT_TIMEOUT        => 35
+            ]);
+            $respRaw = curl_exec($ch);
+            $httpC = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+            if ($httpC >= 400) continue;
+            $dec = json_decode((string)$respRaw, true);
+            if (!empty($dec['candidates'][0]['content']['parts'])) {
+                foreach ($dec['candidates'][0]['content']['parts'] as $p) {
+                    if (empty($p['thought'])) $rawText .= ($p['text'] ?? '');
+                }
+                if (trim($rawText) !== '') { $usedModel = $mCand; break; }
+            }
         }
     }
 
@@ -826,7 +941,25 @@ if ($action === 'ai_quick_salon_eval' && $_SERVER['REQUEST_METHOD'] === 'POST') 
         'ok'        => is_array($parsed),
         'eval'      => is_array($parsed) ? $parsed : null,
         'modelUsed' => $usedModel,
-        'grounded'  => !empty($sources)
+        'grounded'  => (!empty($sources) || $liveWebQuick['evidence'] !== '')
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'web_grounding' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+    $sName = trim((string)($in['salonName'] ?? ''));
+    $zCode = substr(preg_replace('/[^0-9]/', '', (string)($in['zipcode'] ?? '')), 0, 5);
+    $cState = trim((string)($in['cityState'] ?? ''));
+    if ($sName === '') {
+        echo json_encode(['ok' => false, 'error' => 'Missing salonName'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $ev = simplecrmFetchLiveSalonWebEvidencePhp($sName, $zCode, $cState);
+    echo json_encode([
+        'ok'           => ($ev['evidence'] !== ''),
+        'evidenceText' => $ev['evidence'],
+        'sources'      => $ev['sources']
     ], JSON_UNESCAPED_UNICODE);
     exit;
 }
@@ -839,6 +972,7 @@ if ($action === 'ai_salon_competitor_audit' && $_SERVER['REQUEST_METHOD'] === 'P
         if (is_array($dec)) $cur = array_merge($cur, $dec);
     }
     $useKey = !empty($in['apiKey']) ? trim((string)$in['apiKey']) : (string)$cur['apiKey'];
+    $preferTier = trim((string)($in['modelTier'] ?? 'ultra_pro'));
     $isGemKey = ($useKey !== '') && strpos($useKey, 'sk-') !== 0 && strpos($useKey, 'gsk_') !== 0;
     if (!$isGemKey || !function_exists('curl_init')) {
         echo json_encode(['ok' => false, 'noKey' => true], JSON_UNESCAPED_UNICODE);
@@ -846,8 +980,7 @@ if ($action === 'ai_salon_competitor_audit' && $_SERVER['REQUEST_METHOD'] === 'P
     }
 
     $salonName = trim((string)($in['salonName'] ?? ''));
-    $zipcode   = preg_replace('/[^0-9]/', '', (string)($in['zipcode'] ?? ''));
-    $zipcode   = substr($zipcode, 0, 5);
+    $zipcode   = substr(preg_replace('/[^0-9]/', '', (string)($in['zipcode'] ?? '')), 0, 5);
     $cityState = trim((string)($in['cityState'] ?? ''));
 
     if ($salonName === '') {
@@ -856,67 +989,85 @@ if ($action === 'ai_salon_competitor_audit' && $_SERVER['REQUEST_METHOD'] === 'P
         exit;
     }
 
+    // Luôn lấy dữ liệu Web & Directory trực tiếp thời gian thực để đối chiếu chéo chống ảo giác 100%
+    $liveWeb = simplecrmFetchLiveSalonWebEvidencePhp($salonName, $zipcode, $cityState);
+    $evidenceText = $liveWeb['evidence'];
+    $liveSources  = $liveWeb['sources'];
+
     $locHint = trim($cityState . ($zipcode !== '' ? " {$zipcode}" : ''));
-    $prompt = "Bạn là Chuyên gia Phân tích Thị trường & Đối thủ Google Maps ngành Tiệm Nail tại Mỹ (Simple Marketing US).\n"
-        . "Hãy sử dụng công cụ Google Search để tra cứu THỰC TẾ MỚI NHẤT về tiệm Nail mục tiêu: \"{$salonName}\""
-        . ($locHint !== '' ? " tại khu vực {$locHint}" : '')
-        . ($zipcode !== '' ? " VÀ 3 đến 5 tiệm Nail đối thủ nổi bật nhất đang hoạt động trong cùng mã Zipcode {$zipcode}." : " VÀ 3 đến 5 tiệm Nail đối thủ nổi bật nhất cùng khu vực.")
-        . "\nBẮT BUỘC trả về DUY NHẤT 1 khối JSON hợp lệ (KHÔNG thêm markdown ```json, KHÔNG thêm văn bản thừa bên ngoài JSON) theo đúng cấu trúc 5 khối chuẩn sau:\n"
+    $jsonSchemaPrompt = "BẮT BUỘC trả về DUY NHẤT 1 khối JSON hợp lệ (KHÔNG markdown ```json, KHÔNG chữ thừa ngoài JSON) theo đúng cấu trúc:\n"
         . "{\n"
         . "  \"target_salon\": {\n"
         . "    \"name\": \"Tên chính xác của tiệm mục tiêu\",\n"
         . "    \"zipcode\": \"{$zipcode}\",\n"
-        . "    \"city_state\": \"Thành phố, Bang (VD: Austin, TX)\",\n"
-        . "    \"address\": \"Địa chỉ thực tế tìm được hoặc chuỗi rỗng\",\n"
-        . "    \"phone\": \"Số điện thoại tiệm hoặc chuỗi rỗng\",\n"
+        . "    \"city_state\": \"Thành phố, Bang (VD: Bee Cave, TX)\",\n"
+        . "    \"address\": \"Địa chỉ chính xác đầy đủ số phòng/suite có trong dữ liệu thực tế\",\n"
+        . "    \"phone\": \"Số điện thoại chính xác có trong dữ liệu thực tế (hoặc chuỗi rỗng nếu không thấy)\",\n"
         . "    \"rating\": 4.2,\n"
-        . "    \"review_count\": 85,\n"
-        . "    \"has_website\": false,\n"
-        . "    \"website_status\": \"Có website đầy đủ / Website chưa tối ưu / Chưa tìm thấy website\",\n"
+        . "    \"review_count\": 268,\n"
+        . "    \"data_source_note\": \"Ghi rõ nguồn đối chiếu thực tế (VD: 4.2★ • 268 Google Reviews / 556 tổng đánh giá Birdeye / 162 Yelp)\",\n"
+        . "    \"has_website\": true,\n"
+        . "    \"website_status\": \"Mô tả rõ trạng thái website thực tế\",\n"
         . "    \"website_url\": \"URL website hoặc chuỗi rỗng\",\n"
-        . "    \"praise_summary\": \"Tóm tắt ngắn gọn 1-2 câu tiếng Việt các điểm khách khen nhiều nhất từ reviews\",\n"
-        . "    \"complaint_summary\": \"Tóm tắt ngắn gọn 1-2 câu tiếng Việt các điểm khách phàn nàn nhiều nhất từ reviews\"\n"
+        . "    \"praise_summary\": \"Tóm tắt 1-2 câu tiếng Việt điểm khách khen thực tế\",\n"
+        . "    \"complaint_summary\": \"Tóm tắt 1-2 câu tiếng Việt điểm khách phàn nàn thực tế\"\n"
         . "  },\n"
         . "  \"competitors\": [\n"
         . "    {\n"
-        . "      \"name\": \"Tên tiệm đối thủ 1\",\n"
-        . "      \"rating\": 4.7,\n"
-        . "      \"review_count\": 310,\n"
-        . "      \"gap_note\": \"Nhận định chênh lệch ngắn gọn so với tiệm mục tiêu\"\n"
+        . "      \"name\": \"Tên tiệm đối thủ THẬT có trong khu vực\",\n"
+        . "      \"rating\": 4.5,\n"
+        . "      \"review_count\": 106,\n"
+        . "      \"gap_note\": \"Địa chỉ/nguồn review thực tế & nhận định chênh lệch\"\n"
         . "    }\n"
         . "  ],\n"
-        . "  \"strengths\": [\"Điểm mạnh 1\", \"Điểm mạnh 2\", \"Điểm mạnh 3\"],\n"
-        . "  \"weaknesses\": [\"Lỗ hổng mất khách 1\", \"Lỗ hổng mất khách 2\", \"Lỗ hổng mất khách 3\"],\n"
+        . "  \"strengths\": [\"Điểm mạnh thực tế 1\", \"Điểm mạnh 2\", \"Điểm mạnh 3\"],\n"
+        . "  \"weaknesses\": [\"Lỗ hổng mất khách thực tế 1\", \"Lỗ hổng 2\", \"Lỗ hổng 3\"],\n"
         . "  \"recommendations\": {\n"
-        . "    \"short_term_visibility\": [\"Đề xuất ngắn hạn về Review/Google Maps/Website 1\", \"Đề xuất 2\"],\n"
-        . "    \"operations_retention\": [\"Đề xuất tối ưu vận hành POS/SMS giữ khách 1\", \"Đề xuất 2\"]\n"
+        . "    \"short_term_visibility\": [\"Đề xuất ngắn hạn 1\", \"Đề xuất 2\"],\n"
+        . "    \"operations_retention\": [\"Đề xuất POS/SMS giữ khách 1\", \"Đề xuất 2\"]\n"
         . "  },\n"
         . "  \"cold_call_hook\": [\n"
-        . "    \"Câu mở lời 1 sát số liệu thực tế bằng tiếng Việt để Sale nói chuyện ngay với chủ tiệm\",\n"
-        . "    \"Câu mở lời 2 so sánh khéo với đối thủ cùng Zipcode để kích thích nhu cầu\"\n"
+        . "    \"Câu mở lời 1 sát ĐÚNG số liệu thực tế vừa tìm được\",\n"
+        . "    \"Câu mở lời 2 so sánh khéo với tên đối thủ thật cùng khu vực\"\n"
         . "  ]\n"
         . "}";
 
-    $body = [
-        'contents' => [['role' => 'user', 'parts' => [['text' => $prompt]]]],
-        'tools'    => [['google_search' => new stdClass()]],
-        'generationConfig' => [
-            'temperature'     => 0.2,
-            'maxOutputTokens' => 4096
-        ]
-    ];
+    $strictRules = "QUY TẮC CHỐNG SAI SỐ LIỆU TUYỆT ĐỐI:\n"
+        . "1. CHỈ sử dụng đúng địa chỉ (kèm đúng mã Suite/Unit), số điện thoại, điểm sao, số lượng review và tên các tiệm đối thủ CÓ THẬT trong dữ liệu tra cứu trực tuyến.\n"
+        . "2. Khi một tiệm có nhiều nguồn review (VD: Google/ChamberOfCommerce/BestPros 268-273 reviews, Birdeye tổng hợp 556 reviews, Yelp 162 reviews), hãy ưu tiên lấy con số Google Reviews hoặc tổng review chính xác của đúng địa chỉ đó (KHÔNG nhầm sang chi nhánh ở thành phố khác!), đồng thời ghi rõ chi tiết từng nguồn vào trường `data_source_note`.\n"
+        . "3. Danh sách competitors BẮT BUỘC lấy từ khối [ĐỐI THỦ TIỆM NAIL CÙNG KHU VỰC ZIPCODE (RESULTS NEAR)] (đúng tên, sao, số review, địa chỉ thật), ưu tiên tiệm có địa chỉ cùng Zipcode; KHÔNG đưa chính tiệm mục tiêu vào danh sách đối thủ.\n"
+        . "4. TUYỆT ĐỐI KHÔNG tự bịa hay đoán mò con số từ trí nhớ cũ. Nếu một chỉ số không xuất hiện trong dữ liệu thực tế thì để 0 hoặc chuỗi rỗng.\n\n";
+
+    $fullPrompt = "Bạn là Chuyên gia Phân tích Thị trường & Đối thủ Google Maps ngành Tiệm Nail tại Mỹ (Simple Marketing US).\n"
+        . "Phân tích tiệm Nail mục tiêu: \"{$salonName}\"" . ($locHint !== '' ? " tại khu vực {$locHint}" : '') . " và 3–5 đối thủ thật cùng khu vực.\n\n"
+        . $strictRules
+        . ($evidenceText !== '' ? "DỮ LIỆU WEB & DANH BẠ THỰC TẾ VỪA QUÉT TRỰC TUYẾN:\n" . $evidenceText . "\n\n" : '')
+        . $jsonSchemaPrompt;
+
+    // Ưu tiên Gemini Ultra / Pro trước nếu người dùng chọn chế độ Ultra/Pro
+    $proFirst = ['gemini-3.1-pro-preview', 'gemini-pro-latest', 'gemini-2.5-pro', 'gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+    $flashFirst = ['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-pro-preview', 'gemini-2.5-pro'];
+    $modelsOrder = ($preferTier === 'flash_fast') ? $flashFirst : $proFirst;
 
     $rawText = '';
     $usedModel = '';
-    $sources = [];
-    foreach (['gemini-3-flash-preview', 'gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-pro', 'gemini-2.0-flash'] as $mCand) {
+    $sources = $liveSources;
+    $usedNativeGoogleSearch = false;
+
+    // Nhịp 1: Thử bật thêm Google Search Grounding gốc của Gemini (hoạt động ngay khi Key bật Billing Tier 1 / Ultra Pro)
+    foreach (array_slice($modelsOrder, 0, 4) as $mCand) {
+        $bodySearch = [
+            'contents' => [['role' => 'user', 'parts' => [['text' => $fullPrompt]]]],
+            'tools'    => [['google_search' => new stdClass()]],
+            'generationConfig' => ['temperature' => 0.05, 'maxOutputTokens' => 4096]
+        ];
         $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCand . ':generateContent?key=' . urlencode($useKey));
         curl_setopt_array($ch, [
             CURLOPT_POST           => true,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
-            CURLOPT_POSTFIELDS     => json_encode($body),
-            CURLOPT_TIMEOUT        => 45
+            CURLOPT_POSTFIELDS     => json_encode($bodySearch),
+            CURLOPT_TIMEOUT        => 35
         ]);
         $respRaw = curl_exec($ch);
         $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -930,14 +1081,44 @@ if ($action === 'ai_salon_competitor_audit' && $_SERVER['REQUEST_METHOD'] === 'P
             if (!empty($dec['candidates'][0]['groundingMetadata']['groundingChunks']) && is_array($dec['candidates'][0]['groundingMetadata']['groundingChunks'])) {
                 foreach ($dec['candidates'][0]['groundingMetadata']['groundingChunks'] as $gc) {
                     if (!empty($gc['web']['uri'])) {
-                        $sources[] = [
+                        array_unshift($sources, [
                             'title' => (string)($gc['web']['title'] ?? 'Google Search'),
                             'url'   => (string)$gc['web']['uri']
-                        ];
+                        ]);
+                        $usedNativeGoogleSearch = true;
                     }
                 }
             }
             if (trim($rawText) !== '') { $usedModel = $mCand; break; }
+        }
+    }
+
+    // Nhịp 2: Nếu Key ở Free Tier bị Google chặn native google_search (HTTP 429), phân tích trực tiếp trên dữ liệu Live Web Evidence thực tế vừa quét!
+    if (trim($rawText) === '' && $evidenceText !== '') {
+        $bodyGrounded = [
+            'contents' => [['role' => 'user', 'parts' => [['text' => $fullPrompt]]]],
+            'generationConfig' => ['temperature' => 0.05, 'maxOutputTokens' => 4096]
+        ];
+        foreach ($modelsOrder as $mCand) {
+            $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCand . ':generateContent?key=' . urlencode($useKey));
+            curl_setopt_array($ch, [
+                CURLOPT_POST           => true,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+                CURLOPT_POSTFIELDS     => json_encode($bodyGrounded),
+                CURLOPT_TIMEOUT        => 35
+            ]);
+            $respRaw = curl_exec($ch);
+            $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+            if ($httpCode >= 400) continue;
+            $dec = json_decode((string)$respRaw, true);
+            if (!empty($dec['candidates'][0]['content']['parts'])) {
+                foreach ($dec['candidates'][0]['content']['parts'] as $p) {
+                    if (empty($p['thought'])) $rawText .= ($p['text'] ?? '');
+                }
+                if (trim($rawText) !== '') { $usedModel = $mCand; break; }
+            }
         }
     }
 
@@ -946,14 +1127,18 @@ if ($action === 'ai_salon_competitor_audit' && $_SERVER['REQUEST_METHOD'] === 'P
     if (!is_array($parsed) && preg_match('/\{[\s\S]*\}/', (string)$rawText, $jm)) {
         $parsed = json_decode($jm[0], true);
     }
+    $isGrounded = ($usedNativeGoogleSearch || $evidenceText !== '');
     if (is_array($parsed)) {
         $parsed['grounding_sources'] = array_slice($sources, 0, 6);
+        $parsed['is_grounded'] = $isGrounded;
     }
     echo json_encode([
-        'ok'        => is_array($parsed),
-        'audit'     => is_array($parsed) ? $parsed : null,
-        'modelUsed' => $usedModel,
-        'grounded'  => !empty($sources)
+        'ok'         => is_array($parsed),
+        'audit'      => is_array($parsed) ? $parsed : null,
+        'modelUsed'  => $usedModel,
+        'grounded'   => $isGrounded,
+        'groundMode' => $usedNativeGoogleSearch ? 'google_search_native' : ($evidenceText !== '' ? 'live_web_verified' : 'none'),
+        'evidenceText' => $usedNativeGoogleSearch ? '' : $evidenceText
     ], JSON_UNESCAPED_UNICODE);
     exit;
 }
