@@ -598,7 +598,7 @@ function simplecrmFireOutgoingWebhooks($dataDir, $eventType, $eventData, $forceT
     return ['sent' => !empty($results), 'results' => $results];
 }
 
-// ==================== 8. SALON MINI-AUDIT (AI FULL-REVIEW SWOT) & INTERACTIVE PROPOSALS ====================
+// ==================== 8. INTERACTIVE MOBILE PROPOSALS ====================
 function simplecrmReadJsonMapFile($file) {
     if (!file_exists($file)) return [];
     $dec = json_decode((string)@file_get_contents($file), true);
@@ -616,29 +616,6 @@ function simplecrmWriteJsonMapFile($file, $map) {
     fflush($fp);
     @flock($fp, LOCK_UN);
     fclose($fp);
-}
-
-function simplecrmSaveSalonAudit($dataDir, $auditObj) {
-    $file = $dataDir . DIRECTORY_SEPARATOR . 'salon-audits.json';
-    $map = simplecrmReadJsonMapFile($file);
-    $tok = !empty($auditObj['token']) ? preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$auditObj['token']) : bin2hex(random_bytes(12));
-    if (strlen($tok) < 10) $tok = bin2hex(random_bytes(12));
-    $auditObj['token'] = $tok;
-    $auditObj['updatedAt'] = gmdate('c');
-    if (empty($auditObj['createdAt'])) $auditObj['createdAt'] = gmdate('c');
-    $map[$tok] = $auditObj;
-    if (count($map) > 500) {
-        $map = array_slice($map, -500, null, true);
-    }
-    simplecrmWriteJsonMapFile($file, $map);
-    return $auditObj;
-}
-
-function simplecrmFindSalonAuditByToken($dataDir, $token) {
-    $tok = preg_replace('/[^a-zA-Z0-9_-]/', '', trim((string)$token));
-    if (strlen($tok) < 10) return null;
-    $map = simplecrmReadJsonMapFile($dataDir . DIRECTORY_SEPARATOR . 'salon-audits.json');
-    return (isset($map[$tok]) && is_array($map[$tok])) ? $map[$tok] : null;
 }
 
 function simplecrmSaveProposal($dataDir, $propObj) {

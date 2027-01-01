@@ -1,5 +1,5 @@
 {
-    "buildId":  "20270101-175714",
-    "updatedAt":  "2027-01-01T17:57:14.7771174+07:00",
-    "notes":  "Fix AI Soi Tiem wrong data: Live Web Grounding (Google/Birdeye/Yelp/Chamber + Results-near competitors) before AI, Gemini Ultra/Pro tier selector, evidence-verified website/phone, stale cache invalidation"
+    "buildId":  "20270101-184458",
+    "updatedAt":  "2027-01-01T18:44:58.8527667+07:00",
+    "notes":  "Xóa hoàn toàn AI Soi Tiệm \u0026 Audit Review AI; khôi phục bản đồ Tìm Theo ZIP thuần gọn nhẹ"
 }
