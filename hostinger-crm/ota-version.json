@@ -1,5 +1,5 @@
 {
-    "buildId":  "20270101-074448",
-    "updatedAt":  "2027-01-01T07:44:48.5608505+07:00",
-    "notes":  "Fix RingCentral SMS Deep Link URI (rcapp://r/sms?type=new + rcmobile/Web fallback modes)"
+    "buildId":  "20270101-080727",
+    "updatedAt":  "2027-01-01T08:07:27.3970628+07:00",
+    "notes":  "Production Hardening Pack: PIN Brute-Force Lockout, 20s IMAP Cache, Lazy-Load \u003e1MB, Collapsible Sidebar, Ops RBAC + Delta Sync \u0026 Outgoing Webhooks"
 }

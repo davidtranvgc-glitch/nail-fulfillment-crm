@@ -993,7 +993,8 @@
 
       const sinceRev = forceFullPull ? 0 : lastKnownFulfillRev;
       const salesSince = forceFullPull ? 0 : lastKnownSalesRev;
-      const url = getFulfillmentSyncEndpoint("since=" + sinceRev + "&salesSince=" + salesSince + "&t=" + Date.now());
+      const deltaPart = !forceFullPull && sinceRev > 0 ? "&delta=1" : "";
+      const url = getFulfillmentSyncEndpoint("since=" + sinceRev + "&salesSince=" + salesSince + deltaPart + "&t=" + Date.now());
 
       if (window.SimpleCRMPinGate && typeof window.SimpleCRMPinGate.waitUntilUnlocked === "function") {
         await window.SimpleCRMPinGate.waitUntilUnlocked();
@@ -1058,9 +1059,11 @@
         }
       }
 
-      for (const [lid, lClient] of localMap.entries()) {
-        if (!remoteClientsObj[lid] && !remoteDeletedObj[lid] && !isOldV1DemoRecord(lClient)) {
-          localOnlyToUpload.push(lClient);
+      if (!payload.isDelta) {
+        for (const [lid, lClient] of localMap.entries()) {
+          if (!remoteClientsObj[lid] && !remoteDeletedObj[lid] && !isOldV1DemoRecord(lClient)) {
+            localOnlyToUpload.push(lClient);
+          }
         }
       }
 
@@ -2264,8 +2267,36 @@
     );
   }
 
+  // -------------------- RBAC PHÂN QUYỀN ĐỒNG BỘ TỪ PIN GATE --------------------
+  function getCurrentAuthUser() {
+    if (window.SimpleCRMPinGate && typeof window.SimpleCRMPinGate.getCurrentUser === "function") {
+      const u = window.SimpleCRMPinGate.getCurrentUser();
+      if (u && u.role) return u;
+    }
+    if (window.SimpleCRMAuthUser && window.SimpleCRMAuthUser.role) {
+      return window.SimpleCRMAuthUser;
+    }
+    try {
+      const raw = localStorage.getItem("simple_crm_auth_user_v1");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.role) return parsed;
+      }
+    } catch (_) {}
+    return { id: "usr_admin_leon", name: "Leon", role: "admin", isAdmin: true };
+  }
+
+  function isCurrentUserAdmin() {
+    const u = getCurrentAuthUser();
+    return Boolean(u && (u.isAdmin || u.role === "admin"));
+  }
+
   // 8. XÓA KHÁCH HÀNG / QUẢN LÝ 8 DATA MẪU KIỂM THỬ
   async function deleteClient(clientId) {
+    if (!isCurrentUserAdmin()) {
+      alert("🔒 Chỉ tài khoản Admin mới có quyền xóa hồ sơ khách hàng!");
+      return false;
+    }
     const target = memoryClients.find((c) => c.id === clientId);
     if (target && !target.isSampleData) {
       markExternalLeadDismissed(target.external_lead_id, target.normalizedPhone);
@@ -2276,6 +2307,7 @@
     flushPendingDeltaToServer();
     broadcastSyncEvent({ type: "client_deleted", clientId });
     notifySubscribers({ type: "client_deleted", clientId });
+    return true;
   }
 
   async function clearSampleDataOnly() {
@@ -2295,6 +2327,10 @@
   }
 
   async function clearAllClients() {
+    if (!isCurrentUserAdmin()) {
+      alert("🔒 Chỉ tài khoản Admin mới có quyền xóa toàn bộ kho khách hàng!");
+      return memoryClients;
+    }
     try { localStorage.setItem(LS_V2_SAMPLE_PURGED, "1"); } catch (_) {}
     for (const c of memoryClients) {
       if (!c.isSampleData) markExternalLeadDismissed(c.external_lead_id, c.normalizedPhone);
@@ -2433,6 +2469,10 @@
   }
 
   function exportToJSON() {
+    if (!isCurrentUserAdmin()) {
+      alert("🔒 Chỉ tài khoản Admin mới có quyền Export danh sách khách hàng!");
+      return;
+    }
     const payload = {
       app: "Simple CRM — Post-Sales & Client Success V2",
       exportedAt: new Date().toISOString(),
@@ -2444,6 +2484,10 @@
   }
 
   function exportToCSV() {
+    if (!isCurrentUserAdmin()) {
+      alert("🔒 Chỉ tài khoản Admin mới có quyền Export danh sách khách hàng!");
+      return;
+    }
     if (memoryClients.length === 0) return;
     const stageMap = {
       onboarding: "Cột 1 - Chờ kích hoạt",
@@ -3147,6 +3191,8 @@
     saveBridgeConfig,
     getColdCallAppUrl,
     getShareableOnlineUrl,
+    getCurrentAuthUser,
+    isCurrentUserAdmin,
     buildClientReportUrl,
     ensureClientReportToken,
     openClientReportPreview,

@@ -345,6 +345,7 @@
       const candidateToken = await hashPinToken(val);
       let verifiedUser = null;
       let verifiedOk = false;
+      let serverErrorMsg = "";
 
       if (nativeFetch && window.location.protocol !== "file:") {
         try {
@@ -360,8 +361,12 @@
               verifiedOk = true;
               verifiedUser = data.user || { id: "usr_admin_leon", name: "Leon", role: "admin", isAdmin: true };
             }
-          } else if (resp.status === 401) {
+          } else if (resp.status === 401 || resp.status === 429) {
             verifiedOk = false;
+            try {
+              const errJson = await resp.json();
+              if (errJson && errJson.error) serverErrorMsg = String(errJson.error);
+            } catch (_) {}
           } else if (candidateToken === MASTER_FALLBACK_TOKEN) {
             verifiedOk = true;
             verifiedUser = { id: "usr_admin_leon", name: "Leon", role: "admin", isAdmin: true };
@@ -380,7 +385,7 @@
       if (!verifiedOk) {
         verifying = false;
         errEl.style.color = "#e11d48";
-        errEl.textContent = "❌ Mã PIN nhân viên không đúng hoặc tài khoản đã bị khóa!";
+        errEl.textContent = "❌ " + (serverErrorMsg || "Mã PIN nhân viên không đúng hoặc tài khoản đã bị khóa!");
         input.value = "";
         input.focus();
         return;

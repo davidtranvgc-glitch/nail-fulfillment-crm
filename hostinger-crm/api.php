@@ -119,6 +119,19 @@ function setPinAuthCookie($token, $isHttps, $ttlSeconds) {
 }
 
 if ($action === 'verify_pin') {
+    $lockInfo = simplecrmCheckPinLockout($dataDir);
+    if (!empty($lockInfo['locked'])) {
+        $minsLeft = max(1, (int)ceil(((int)$lockInfo['retryAfterSec']) / 60));
+        http_response_code(429);
+        echo json_encode([
+            'ok'            => false,
+            'locked'        => true,
+            'retryAfterSec' => (int)$lockInfo['retryAfterSec'],
+            'error'         => "IP này tạm bị khóa do nhập sai PIN 5 lần liên tiếp. Vui lòng thử lại sau {$minsLeft} phút."
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
     $in = json_decode((string)file_get_contents('php://input'), true);
     if (!is_array($in)) $in = [];
     $pinIn = isset($in['pin']) ? trim((string)$in['pin']) : (isset($_SERVER['HTTP_X_CRM_PIN']) ? trim((string)$_SERVER['HTTP_X_CRM_PIN']) : '');
@@ -126,6 +139,7 @@ if ($action === 'verify_pin') {
 
     $authUser = simplecrmResolveUserByCredential($dataDir, $expectedPin, $pinIn, $tokIn);
     if ($authUser !== null) {
+        simplecrmRecordPinResult($dataDir, true);
         setPinAuthCookie($authUser['token'], $isHttps, 2592000); // 30 ngày
         if ($pinIn !== '') {
             simplecrmAppendAudit($dataDir, $authUser['name'], $authUser['role'], 'login', $authUser['id'], 'Đăng nhập bằng mã PIN cá nhân (' . strtoupper($authUser['role']) . ')');
@@ -144,11 +158,19 @@ if ($action === 'verify_pin') {
         exit;
     }
 
-    usleep(250000);
-    http_response_code(401);
+    $failInfo = simplecrmRecordPinResult($dataDir, false);
+    if (!empty($failInfo['justLocked'])) {
+        simplecrmAppendAudit($dataDir, 'Security Guard', 'system', 'pin_brute_force_locked', simplecrmClientIp(), 'Khóa tạm 15 phút IP ' . simplecrmClientIp() . ' sau 5 lần nhập sai PIN liên tiếp');
+    }
+    usleep(350000);
+    http_response_code(!empty($failInfo['locked']) ? 429 : 401);
     echo json_encode([
-        'ok'    => false,
-        'error' => 'Mã PIN nhân viên không chính xác hoặc tài khoản đã bị khóa.'
+        'ok'        => false,
+        'locked'    => !empty($failInfo['locked']),
+        'remaining' => (int)($failInfo['remaining'] ?? 0),
+        'error'     => !empty($failInfo['locked'])
+            ? 'Bạn đã nhập sai PIN 5 lần liên tiếp. IP đã bị khóa tạm 15 phút để bảo vệ dữ liệu!'
+            : ('Mã PIN nhân viên không chính xác (còn ' . (int)($failInfo['remaining'] ?? 0) . ' lần thử trước khi khóa tạm 15 phút).')
     ], JSON_UNESCAPED_UNICODE);
     exit;
 }
@@ -412,6 +434,43 @@ if ($action === 'audit_log') {
         'ok'   => true,
         'logs' => simplecrmReadAuditLogs($dataDir, $lim)
     ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'outgoing_webhooks') {
+    $cfg = simplecrmReadWebhookConfig($dataDir);
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        if (!$isAdminUser) {
+            http_response_code(403);
+            echo json_encode(['ok' => false, 'error' => 'Chỉ tài khoản Admin mới được phép cấu hình Webhook bên ngoài.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+        $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+        $op = (string)($in['op'] ?? 'save');
+        if ($op === 'test') {
+            $testRes = simplecrmFireOutgoingWebhooks($dataDir, 'test_ping', [
+                'title'   => '✅ Simple CRM — Kết nối Webhook thành công!',
+                'message' => 'Kiểm thử từ tài khoản ' . $currentActor . ' lúc ' . date('H:i d/m/Y') . ' • Sẵn sàng nhận tin Closed Won, Phản hồi Email & Support khẩn cấp.',
+                'actor'   => $currentActor
+            ], true);
+            echo json_encode(['ok' => true, 'testResult' => $testRes], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+        $nextCfg = [
+            'enabled'         => !empty($in['enabled']),
+            'slackUrl'        => trim((string)($in['slackUrl'] ?? '')),
+            'zapierUrl'       => trim((string)($in['zapierUrl'] ?? '')),
+            'onClosedWon'     => !empty($in['onClosedWon']),
+            'onEmailReply'    => !empty($in['onEmailReply']),
+            'onUrgentSupport' => !empty($in['onUrgentSupport']),
+            'updatedAt'       => gmdate('c')
+        ];
+        simplecrmWriteWebhookConfig($dataDir, $nextCfg);
+        simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'webhook_config', 'outgoing_webhooks', 'Cập nhật cấu hình Outgoing Webhook (' . ($nextCfg['enabled'] ? 'BẬT' : 'TẮT') . ')');
+        echo json_encode(['ok' => true, 'config' => $nextCfg], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    echo json_encode(['ok' => true, 'config' => $isAdminUser ? $cfg : ['enabled' => !empty($cfg['enabled'])]], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
@@ -1300,6 +1359,28 @@ if ($action === 'fulfillment_sync') {
             simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'ops_delete_client', implode(',', array_slice($deletedClientIds, 0, 5)), 'Xóa ' . count($deletedClientIds) . ' hồ sơ khách hàng Vận hành');
         }
 
+        // Bắn Outgoing Webhook (Slack/Zapier) nếu phát sinh phiếu Support Khẩn cấp mới
+        if (!empty($payload['upserts']) && is_array($payload['upserts'])) {
+            foreach ($payload['upserts'] as $upC) {
+                if (!is_array($upC) || empty($upC['supportTickets']) || !is_array($upC['supportTickets'])) continue;
+                foreach ($upC['supportTickets'] as $tk) {
+                    if (is_array($tk) && ($tk['priority'] ?? '') === 'urgent' && ($tk['status'] ?? '') === 'open') {
+                        $tkTs = !empty($tk['createdAt']) ? strtotime((string)$tk['createdAt']) : 0;
+                        if ($tkTs > 0 && (time() - $tkTs) <= 90) {
+                            simplecrmFireOutgoingWebhooks($dataDir, 'urgent_support', [
+                                'title'       => '🔴 PHIẾU SUPPORT KHẨN CẤP — ' . (string)($upC['salonName'] ?? 'Tiệm Nail'),
+                                'message'     => 'Loại: ' . (string)($tk['category'] ?? '') . ' | Nội dung: ' . (string)($tk['description'] ?? '') . ' | Phụ trách: ' . (string)($tk['assignee'] ?? ''),
+                                'salonName'   => (string)($upC['salonName'] ?? ''),
+                                'ticketCode'  => (string)($tk['code'] ?? ''),
+                                'category'    => (string)($tk['category'] ?? ''),
+                                'description' => (string)($tk['description'] ?? '')
+                            ]);
+                        }
+                    }
+                }
+            }
+        }
+
         // Đồng bộ ngược tiến độ Vận hành / Thanh toán / Upsell sang bảng CRM Sale ngay trên Server!
         if (!empty($reverseSnapshots)) {
             applyReverseSnapshotsToSalesDb($dbFile, $reverseSnapshots);
@@ -1316,9 +1397,10 @@ if ($action === 'fulfillment_sync') {
         exit;
     }
 
-    // GET fulfillment_sync
+    // GET fulfillment_sync (hỗ trợ True Delta Sync khi truyền &delta=1)
     $since      = isset($_GET['since']) ? (int)$_GET['since'] : 0;
     $salesSince = isset($_GET['salesSince']) ? (int)$_GET['salesSince'] : 0;
+    $wantDelta  = !empty($_GET['delta']) && $since > 0;
 
     $fDb = readFulfillDb($fulfillDbFile);
     $sDb = readSharedDb($dbFile);
@@ -1330,6 +1412,8 @@ if ($action === 'fulfillment_sync') {
         echo json_encode([
             'ok'            => true,
             'upToDate'      => true,
+            'isDelta'       => $wantDelta,
+            'storageEngine' => simplecrmHasSqlite() ? 'sqlite_wal' : 'json_locked',
             'revision'      => $fRev,
             'salesRevision' => $sRev
         ], JSON_UNESCAPED_UNICODE);
@@ -1346,9 +1430,29 @@ if ($action === 'fulfillment_sync') {
         }
     }
 
+    if ($wantDelta) {
+        $fDelta = simplecrmQueryFulfillDelta($dataDir, $fDb, $since);
+        echo json_encode([
+            'ok'            => true,
+            'upToDate'      => false,
+            'isDelta'       => true,
+            'storageEngine' => $fDelta['engine'],
+            'revision'      => $fRev,
+            'salesRevision' => $sRev,
+            'updatedAt'     => $fDb['updatedAt'] ?? gmdate('c'),
+            'clients'       => empty($fDelta['clients']) ? new stdClass() : $fDelta['clients'],
+            'deletedIds'    => empty($fDelta['deletedIds']) ? new stdClass() : $fDelta['deletedIds'],
+            'wonLeads'      => $wonLeads
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    simplecrmEnsureSqliteHydratedFulfill($dataDir, $fDb);
     echo json_encode([
         'ok'            => true,
         'upToDate'      => false,
+        'isDelta'       => false,
+        'storageEngine' => simplecrmHasSqlite() ? 'sqlite_wal' : 'json_locked',
         'revision'      => $fRev,
         'salesRevision' => $sRev,
         'updatedAt'     => $fDb['updatedAt'] ?? gmdate('c'),
@@ -1496,6 +1600,14 @@ if ($action === 'mail_inbox') {
         exit;
     }
     $fld = (isset($_GET['folder']) && ($_GET['folder'] === 'Sent' || $_GET['folder'] === 'INBOX.Sent')) ? 'INBOX.Sent' : 'INBOX';
+    $forceFresh = !empty($_GET['force']);
+    if (!$forceFresh) {
+        $cached = simplecrmReadImapCache($dataDir, $fld, 20);
+        if ($cached !== null) {
+            echo json_encode($cached, JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+    }
     $fp = @stream_socket_client('ssl://imap.hostinger.com:993', $errno, $errstr, 12);
     if (!$fp) {
         echo json_encode(['ok' => false, 'error' => "Lỗi kết nối IMAP: $errstr"], JSON_UNESCAPED_UNICODE);
@@ -1580,7 +1692,9 @@ if ($action === 'mail_inbox') {
     }
     @fwrite($fp, "M4 LOGOUT\r\n");
     @fclose($fp);
-    echo json_encode(['ok' => true, 'folder' => $fld, 'total' => $exists, 'unreadCount' => $unreadCount, 'emails' => $emails], JSON_UNESCAPED_UNICODE);
+    $mailResPayload = ['ok' => true, 'folder' => $fld, 'total' => $exists, 'unreadCount' => $unreadCount, 'emails' => $emails, 'fromCache' => false];
+    simplecrmWriteImapCache($dataDir, $fld, $mailResPayload);
+    echo json_encode($mailResPayload, JSON_UNESCAPED_UNICODE);
     exit;
 }
 
@@ -2481,6 +2595,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     simplecrmMirrorSalesToSqlite($dataDir, $updatedSalesDb, $changedLeadIds, $deletedLeadIds, $didResetAll);
     foreach (array_slice($auditEvents, 0, 10) as $ae) {
         simplecrmAppendAudit($dataDir, $currentActor, $currentRole, $ae['action'], $ae['target'], $ae['summary']);
+        if ($ae['action'] === 'deal_won') {
+            $wonLeadObj = isset($updatedSalesDb['leads'][$ae['target']]) ? $updatedSalesDb['leads'][$ae['target']] : [];
+            simplecrmFireOutgoingWebhooks($dataDir, 'deal_won', [
+                'title'       => '🎉 CHỐT ĐƠN MỚI (CLOSED WON)!',
+                'message'     => $ae['summary'] . ' | Sale: ' . $currentActor . (!empty($wonLeadObj['dealPackage']) ? ' | Gói: ' . $wonLeadObj['dealPackage'] : ''),
+                'leadId'      => $ae['target'],
+                'salonName'   => (string)($wonLeadObj['salonName'] ?? ''),
+                'ownerName'   => (string)($wonLeadObj['ownerName'] ?? ''),
+                'phone'       => (string)($wonLeadObj['phone'] ?? ''),
+                'dealPackage' => (string)($wonLeadObj['dealPackage'] ?? ''),
+                'dealValue'   => (float)($wonLeadObj['dealValue'] ?? 0),
+                'salesRep'    => $currentActor
+            ]);
+        }
     }
 
     $fDbNow = readFulfillDb($fulfillDbFile);

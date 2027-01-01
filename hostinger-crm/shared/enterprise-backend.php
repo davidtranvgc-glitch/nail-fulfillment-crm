@@ -357,6 +357,247 @@ function simplecrmFindClientByReportToken($dataDir, $fulfillDbFile, $token) {
     return null;
 }
 
+function simplecrmQueryFulfillDelta($dataDir, $fDb, $sinceRev) {
+    $sinceRev = (int)$sinceRev;
+    $pdo = simplecrmGetSqlite($dataDir);
+    if ($pdo && simplecrmEnsureSqliteHydratedFulfill($dataDir, $fDb)) {
+        try {
+            $clients = [];
+            $st = $pdo->prepare("SELECT id, payload_json FROM fulfillment_clients WHERE rev > ?");
+            $st->execute([$sinceRev]);
+            while ($r = $st->fetch()) {
+                $dec = json_decode((string)$r['payload_json'], true);
+                if (is_array($dec)) $clients[(string)$r['id']] = $dec;
+            }
+            $deleted = [];
+            $sd = $pdo->prepare("SELECT id, deleted_at FROM fulfillment_deleted WHERE rev > ?");
+            $sd->execute([$sinceRev]);
+            while ($r = $sd->fetch()) {
+                $deleted[(string)$r['id']] = (string)$r['deleted_at'];
+            }
+            return [
+                'engine'     => 'sqlite_wal',
+                'isDelta'    => true,
+                'clients'    => $clients,
+                'deletedIds' => $deleted
+            ];
+        } catch (Throwable $e) {}
+    }
+    $clients = [];
+    foreach (($fDb['clients'] ?? []) as $cid => $item) {
+        if (!is_array($item)) continue;
+        $rowRev = isset($item['_serverRev']) ? (int)$item['_serverRev'] : (int)($fDb['revision'] ?? 1);
+        if ($rowRev > $sinceRev) {
+            $clients[(string)$cid] = $item;
+        }
+    }
+    return [
+        'engine'     => 'json_locked',
+        'isDelta'    => true,
+        'clients'    => $clients,
+        'deletedIds' => $fDb['deletedIds'] ?? []
+    ];
+}
+
+// ==================== 5. PIN BRUTE-FORCE RATE LIMITER (5 FAILS -> 15-MIN LOCKOUT) ====================
+function simplecrmClientIp() {
+    if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+        return trim(explode(',', (string)$_SERVER['HTTP_X_FORWARDED_FOR'])[0]);
+    }
+    return trim((string)($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
+}
+
+function simplecrmCheckPinLockout($dataDir) {
+    $file = $dataDir . DIRECTORY_SEPARATOR . 'pin-ratelimit.json';
+    $ip = simplecrmClientIp();
+    $now = time();
+    if (!file_exists($file)) return ['locked' => false, 'retryAfterSec' => 0, 'attempts' => 0];
+    $dec = json_decode((string)@file_get_contents($file), true);
+    if (!is_array($dec) || empty($dec[$ip]) || !is_array($dec[$ip])) {
+        return ['locked' => false, 'retryAfterSec' => 0, 'attempts' => 0];
+    }
+    $rec = $dec[$ip];
+    $lockedUntil = (int)($rec['lockedUntil'] ?? 0);
+    if ($lockedUntil > $now) {
+        return [
+            'locked'        => true,
+            'retryAfterSec' => $lockedUntil - $now,
+            'attempts'      => (int)($rec['attempts'] ?? 5)
+        ];
+    }
+    return ['locked' => false, 'retryAfterSec' => 0, 'attempts' => (int)($rec['attempts'] ?? 0)];
+}
+
+function simplecrmRecordPinResult($dataDir, $success) {
+    $file = $dataDir . DIRECTORY_SEPARATOR . 'pin-ratelimit.json';
+    $ip = simplecrmClientIp();
+    $now = time();
+    $fp = @fopen($file, 'c+');
+    if (!$fp) return ['locked' => false, 'attempts' => 0, 'remaining' => 5];
+    @flock($fp, LOCK_EX);
+    rewind($fp);
+    $map = json_decode((string)stream_get_contents($fp), true);
+    if (!is_array($map)) $map = [];
+
+    // Dọn dẹp IP hết hạn quá 1 giờ
+    foreach ($map as $k => $v) {
+        if (!is_array($v) || (($v['lastFail'] ?? 0) < ($now - 3600) && ($v['lockedUntil'] ?? 0) < $now)) {
+            unset($map[$k]);
+        }
+    }
+
+    $res = ['locked' => false, 'attempts' => 0, 'remaining' => 5, 'justLocked' => false];
+    if ($success) {
+        unset($map[$ip]);
+    } else {
+        $rec = isset($map[$ip]) && is_array($map[$ip]) ? $map[$ip] : ['attempts' => 0, 'firstFail' => $now, 'lockedUntil' => 0];
+        if (($rec['firstFail'] ?? 0) < ($now - 900) && ($rec['lockedUntil'] ?? 0) < $now) {
+            $rec = ['attempts' => 0, 'firstFail' => $now, 'lockedUntil' => 0];
+        }
+        $rec['attempts'] = (int)($rec['attempts'] ?? 0) + 1;
+        $rec['lastFail'] = $now;
+        if ($rec['attempts'] >= 5) {
+            $rec['lockedUntil'] = $now + 900; // Khóa 15 phút
+            $res['locked'] = true;
+            $res['justLocked'] = true;
+            $res['remaining'] = 0;
+        } else {
+            $res['remaining'] = max(0, 5 - $rec['attempts']);
+        }
+        $res['attempts'] = $rec['attempts'];
+        $map[$ip] = $rec;
+    }
+
+    ftruncate($fp, 0);
+    rewind($fp);
+    fwrite($fp, json_encode($map, JSON_UNESCAPED_UNICODE));
+    fflush($fp);
+    @flock($fp, LOCK_UN);
+    fclose($fp);
+    return $res;
+}
+
+// ==================== 6. SERVER-SIDE IMAP INBOX CACHE (20s TTL — CHỐNG RATE LIMIT HOSTINGER) ====================
+function simplecrmReadImapCache($dataDir, $folder, $ttlSec = 20) {
+    $file = $dataDir . DIRECTORY_SEPARATOR . 'imap-inbox-cache.json';
+    if (!file_exists($file)) return null;
+    $dec = json_decode((string)@file_get_contents($file), true);
+    if (!is_array($dec) || empty($dec[$folder]) || !is_array($dec[$folder])) return null;
+    $entry = $dec[$folder];
+    if ((time() - (int)($entry['cachedEpoch'] ?? 0)) <= $ttlSec && isset($entry['payload']) && is_array($entry['payload'])) {
+        $p = $entry['payload'];
+        $p['fromCache'] = true;
+        $p['cacheAgeSec'] = max(0, time() - (int)($entry['cachedEpoch'] ?? 0));
+        return $p;
+    }
+    return null;
+}
+
+function simplecrmWriteImapCache($dataDir, $folder, $payload) {
+    $file = $dataDir . DIRECTORY_SEPARATOR . 'imap-inbox-cache.json';
+    $fp = @fopen($file, 'c+');
+    if (!$fp) return;
+    @flock($fp, LOCK_EX);
+    rewind($fp);
+    $dec = json_decode((string)stream_get_contents($fp), true);
+    if (!is_array($dec)) $dec = [];
+    $dec[$folder] = [
+        'cachedEpoch' => time(),
+        'cachedAt'    => gmdate('c'),
+        'payload'     => $payload
+    ];
+    ftruncate($fp, 0);
+    rewind($fp);
+    fwrite($fp, json_encode($dec, JSON_UNESCAPED_UNICODE));
+    fflush($fp);
+    @flock($fp, LOCK_UN);
+    fclose($fp);
+}
+
+// ==================== 7. OUTGOING WEBHOOK HUB (SLACK • ZAPIER • ASANA • HUBSPOT) ====================
+function simplecrmReadWebhookConfig($dataDir) {
+    $file = $dataDir . DIRECTORY_SEPARATOR . 'outgoing-webhooks.json';
+    $def = [
+        'enabled'         => false,
+        'slackUrl'        => '',
+        'zapierUrl'       => '',
+        'onClosedWon'     => true,
+        'onEmailReply'    => true,
+        'onUrgentSupport' => true,
+        'updatedAt'       => ''
+    ];
+    if (!file_exists($file)) return $def;
+    $dec = json_decode((string)@file_get_contents($file), true);
+    return is_array($dec) ? array_merge($def, $dec) : $def;
+}
+
+function simplecrmWriteWebhookConfig($dataDir, $cfg) {
+    $file = $dataDir . DIRECTORY_SEPARATOR . 'outgoing-webhooks.json';
+    @file_put_contents($file, json_encode($cfg, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+}
+
+function simplecrmPostJsonWebhook($url, $bodyArr, $timeoutSec = 3) {
+    $url = trim((string)$url);
+    if ($url === '' || !preg_match('/^https:\/\//i', $url)) {
+        return ['ok' => false, 'code' => 0, 'error' => 'URL phải bắt đầu bằng https://'];
+    }
+    $json = json_encode($bodyArr, JSON_UNESCAPED_UNICODE);
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+            CURLOPT_POSTFIELDS     => $json,
+            CURLOPT_CONNECTTIMEOUT => min(2, $timeoutSec),
+            CURLOPT_TIMEOUT        => $timeoutSec
+        ]);
+        $resp = curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $err  = curl_error($ch);
+        curl_close($ch);
+        return ['ok' => ($code >= 200 && $code < 300), 'code' => $code, 'error' => $err];
+    }
+    $ctx = stream_context_create([
+        'http' => [
+            'method'  => 'POST',
+            'header'  => "Content-Type: application/json\r\n",
+            'content' => $json,
+            'timeout' => $timeoutSec
+        ]
+    ]);
+    $raw = @file_get_contents($url, false, $ctx);
+    return ['ok' => ($raw !== false), 'code' => ($raw !== false ? 200 : 0), 'error' => ''];
+}
+
+function simplecrmFireOutgoingWebhooks($dataDir, $eventType, $eventData, $forceTest = false) {
+    $cfg = simplecrmReadWebhookConfig($dataDir);
+    if (!$forceTest && empty($cfg['enabled'])) return ['sent' => false];
+    if (!$forceTest) {
+        if ($eventType === 'deal_won' && empty($cfg['onClosedWon'])) return ['sent' => false];
+        if ($eventType === 'email_reply' && empty($cfg['onEmailReply'])) return ['sent' => false];
+        if ($eventType === 'urgent_support' && empty($cfg['onUrgentSupport'])) return ['sent' => false];
+    }
+
+    $results = [];
+    $title = (string)($eventData['title'] ?? 'Simple CRM Event');
+    $msg   = (string)($eventData['message'] ?? '');
+
+    if (!empty($cfg['slackUrl'])) {
+        $slackText = "*" . $title . "*\n" . $msg;
+        $results['slack'] = simplecrmPostJsonWebhook($cfg['slackUrl'], ['text' => $slackText], $forceTest ? 6 : 2);
+    }
+    if (!empty($cfg['zapierUrl'])) {
+        $zapPayload = array_merge([
+            'source'    => 'SimpleCRM',
+            'event'     => $eventType,
+            'timestamp' => gmdate('c')
+        ], is_array($eventData) ? $eventData : []);
+        $results['zapier'] = simplecrmPostJsonWebhook($cfg['zapierUrl'], $zapPayload, $forceTest ? 6 : 2);
+    }
+    return ['sent' => !empty($results), 'results' => $results];
+}
+
 // ==================== 2. MULTI-USER RBAC (ADMIN / SALE / OPS) ====================
 function simplecrmPinHash($pin) {
     return hash('sha256', 'simplecrm_pin_v1:' . trim((string)$pin));

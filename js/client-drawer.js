@@ -2260,7 +2260,11 @@ window.CRMUI.runJSXModule(String.raw`
                     📋 Copy tóm tắt & Link thẻ
                   </button>
 
-                  {!confirmDelete ? (
+                  {DataService.isCurrentUserAdmin && !DataService.isCurrentUserAdmin() ? (
+                    <span className="text-[12.5px] font-bold px-2.5 py-1 rounded-lg bg-slate-100 text-slate-400" title="Chỉ tài khoản Admin mới có quyền xóa hồ sơ khách hàng">
+                      🔒 Xóa (Chỉ Admin)
+                    </span>
+                  ) : !confirmDelete ? (
                     <button
                       type="button"
                       onClick={() => setConfirmDelete(true)}
@@ -2272,9 +2276,11 @@ window.CRMUI.runJSXModule(String.raw`
                     <button
                       type="button"
                       onClick={async () => {
-                        await DataService.deleteClient(client.id);
-                        onClose();
-                        showToast("Đã xóa hồ sơ tiệm.", "info");
+                        const ok = await DataService.deleteClient(client.id);
+                        if (ok !== false) {
+                          onClose();
+                          showToast("Đã xóa hồ sơ tiệm.", "info");
+                        }
                       }}
                       className="text-[13px] font-extrabold px-2.5 py-1 rounded-lg bg-rose-600 text-white"
                     >
