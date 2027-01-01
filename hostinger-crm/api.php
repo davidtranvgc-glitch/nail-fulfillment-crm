@@ -956,16 +956,26 @@ function runOtaSyncIfAvailable($rootCrmDir, $otaVersionFile, $otaStateFile, $ghA
 
         // Tải file mới và kiểm tra khớp SHA-256 tuyệt đối trước khi ghi
         $downloaded = null;
-        $candidateRaw = httpGetUrlPhp($rawBase . '/' . $cleanRel . '?v=' . urlencode($remoteBuild) . '&t=' . $now, 12, false);
+        $candidateRaw = httpGetUrlPhp($rawBase . '/' . $cleanRel . '?v=' . urlencode($remoteBuild) . '&t=' . $now, 25, false);
         if ($candidateRaw !== null && strtolower(hash('sha256', $candidateRaw)) === $expectedSha) {
             $downloaded = $candidateRaw;
         } else {
-            // Fallback qua GitHub Contents API (Zero CDN cache) nếu Raw CDN chưa kịp làm mới
-            $ghItemRaw = httpGetUrlPhp($apiBase . '/' . $cleanRel . '?t=' . $now, 12, true);
+            // Fallback qua GitHub Contents API (và Git Blobs API cho file > 1MB như vendor/babel.min.js)
+            $ghItemRaw = httpGetUrlPhp($apiBase . '/' . $cleanRel . '?t=' . $now, 20, true);
             if ($ghItemRaw) {
                 $ghItem = json_decode($ghItemRaw, true);
-                if (is_array($ghItem) && !empty($ghItem['content'])) {
-                    $bin = base64_decode(preg_replace('/\s+/', '', (string)$ghItem['content']));
+                $b64Content = (is_array($ghItem) && !empty($ghItem['content'])) ? (string)$ghItem['content'] : '';
+                if ($b64Content === '' && is_array($ghItem) && !empty($ghItem['git_url'])) {
+                    $blobRaw = httpGetUrlPhp((string)$ghItem['git_url'], 25, true);
+                    if ($blobRaw) {
+                        $blobDec = json_decode($blobRaw, true);
+                        if (is_array($blobDec) && !empty($blobDec['content'])) {
+                            $b64Content = (string)$blobDec['content'];
+                        }
+                    }
+                }
+                if ($b64Content !== '') {
+                    $bin = base64_decode(preg_replace('/\s+/', '', $b64Content));
                     if (is_string($bin) && strtolower(hash('sha256', $bin)) === $expectedSha) {
                         $downloaded = $bin;
                     }

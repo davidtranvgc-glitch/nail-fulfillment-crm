@@ -169,6 +169,9 @@
 
   function runJSXModule(jsxSource, moduleName) {
     try {
+      if (!window.Babel || typeof window.Babel.transform !== "function") {
+        throw new Error("Thư viện biên dịch giao diện (vendor/babel.min.js) chưa được tải. Vui lòng bấm Ctrl+F5 để tải lại trang.");
+      }
       const compiled = window.Babel.transform(jsxSource, {
         presets: ["react"],
         filename: moduleName || "module.jsx"

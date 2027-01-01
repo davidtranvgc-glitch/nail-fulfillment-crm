@@ -1,5 +1,5 @@
 {
-    "buildId":  "20270101-195716",
-    "updatedAt":  "2027-01-01T19:57:16.6949170+07:00",
-    "notes":  "Tích hợp link Form Setup \u0026 mẫu Email Onboarding chuẩn business quốc tế (EN / EN+VI) vào Mail Hostinger nhanh"
+    "buildId":  "20270101-200704",
+    "updatedAt":  "2027-01-01T20:07:05.0245657+07:00",
+    "notes":  "Fix lỗi khởi tạo app.jsx (Babel.transform) trong CRM Nội Bộ /crm/ops: tích hợp tự lưu vendor/babel.min.js + fallback CDN + hỗ trợ OTA file lớn \u003e1MB"
 }
