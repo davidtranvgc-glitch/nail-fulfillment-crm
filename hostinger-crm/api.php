@@ -1526,9 +1526,10 @@ if ($action === 'mail_inbox') {
         if (preg_match('/^M2 /', $ln)) break;
     }
     $emails = [];
+    $unreadCount = 0;
     if ($exists > 0) {
-        $start = max(1, $exists - 14);
-        fwrite($fp, "M3 FETCH $start:$exists (FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])\r\n");
+        $start = max(1, $exists - 19);
+        fwrite($fp, "M3 FETCH $start:$exists (FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO)])\r\n");
         $rawMsgs = [];
         $cur = null;
         while (!feof($fp)) {
@@ -1548,19 +1549,38 @@ if ($action === 'mail_inbox') {
         }
         foreach (array_reverse($rawMsgs) as $rm) {
             $unfolded = preg_replace("/\r?\n[ \t]+/", ' ', $rm['hdr']);
-            $f = ''; $t = ''; $s = ''; $d = '';
+            $f = ''; $t = ''; $s = ''; $d = ''; $mid = ''; $irt = '';
             foreach (preg_split("/\r?\n/", $unfolded) as $hl) {
                 if (stripos($hl, 'From:') === 0) $f = function_exists('iconv_mime_decode') ? @iconv_mime_decode(trim(substr($hl, 5)), 0, 'UTF-8') : trim(substr($hl, 5));
                 elseif (stripos($hl, 'To:') === 0) $t = function_exists('iconv_mime_decode') ? @iconv_mime_decode(trim(substr($hl, 3)), 0, 'UTF-8') : trim(substr($hl, 3));
                 elseif (stripos($hl, 'Subject:') === 0) $s = function_exists('iconv_mime_decode') ? @iconv_mime_decode(trim(substr($hl, 8)), 0, 'UTF-8') : trim(substr($hl, 8));
                 elseif (stripos($hl, 'Date:') === 0) $d = trim(substr($hl, 5));
+                elseif (stripos($hl, 'Message-ID:') === 0) $mid = trim(substr($hl, 11));
+                elseif (stripos($hl, 'In-Reply-To:') === 0) $irt = trim(substr($hl, 12));
             }
-            $emails[] = ['seq' => $rm['seq'], 'seen' => $rm['seen'], 'from' => $f, 'to' => $t, 'subject' => $s ?: '(Không tiêu đề)', 'date' => $d];
+            if (!$rm['seen']) $unreadCount++;
+            $tsEpoch = $d !== '' ? (int)@strtotime($d) : 0;
+            $subjClean = $s !== '' ? $s : '(Không tiêu đề)';
+            $isReply = ($irt !== '' || preg_match('/^\s*(re|fwd)\s*:/i', $subjClean) === 1);
+            $stableKey = $mid !== '' ? ('mid_' . md5($mid)) : ('hdr_' . md5(strtolower($f) . '|' . $subjClean . '|' . $d));
+            $emails[] = [
+                'seq'            => $rm['seq'],
+                'msgKey'         => $stableKey,
+                'seen'           => $rm['seen'],
+                'from'           => $f,
+                'to'             => $t,
+                'subject'        => $subjClean,
+                'date'           => $d,
+                'timestampEpoch' => $tsEpoch,
+                'messageId'      => $mid,
+                'inReplyTo'      => $irt,
+                'isReply'        => $isReply
+            ];
         }
     }
     @fwrite($fp, "M4 LOGOUT\r\n");
     @fclose($fp);
-    echo json_encode(['ok' => true, 'folder' => $fld, 'total' => $exists, 'emails' => $emails], JSON_UNESCAPED_UNICODE);
+    echo json_encode(['ok' => true, 'folder' => $fld, 'total' => $exists, 'unreadCount' => $unreadCount, 'emails' => $emails], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
@@ -1641,7 +1661,8 @@ if ($action === 'mail_tracking_feed') {
         $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
         $op = (string)($in['op'] ?? '');
         if ($op === 'simulate_event') {
-            $evType = (($in['eventType'] ?? 'open') === 'click') ? 'click' : 'open';
+            $rawEvType = (string)($in['eventType'] ?? 'open');
+            $evType = ($rawEvType === 'click') ? 'click' : (($rawEvType === 'reply') ? 'reply' : 'open');
             $tid = !empty($in['tid']) ? preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$in['tid']) : ('trk_sim_' . time());
             $nowIso = gmdate('c');
             if (!isset($st['messages'][$tid])) {
@@ -1655,6 +1676,7 @@ if ($action === 'mail_tracking_feed') {
                     'sentAt'     => $nowIso,
                     'openCount'  => 0,
                     'clickCount' => 0,
+                    'replyCount' => 0,
                     'links'      => []
                 ];
             }
@@ -1662,6 +1684,9 @@ if ($action === 'mail_tracking_feed') {
             if ($evType === 'click') {
                 $msg['clickCount'] = (int)($msg['clickCount'] ?? 0) + 1;
                 $msg['lastClickedAt'] = $nowIso;
+            } elseif ($evType === 'reply') {
+                $msg['replyCount'] = (int)($msg['replyCount'] ?? 0) + 1;
+                $msg['lastRepliedAt'] = $nowIso;
             } else {
                 $msg['openCount'] = (int)($msg['openCount'] ?? 0) + 1;
                 $msg['lastOpenedAt'] = $nowIso;
@@ -1674,10 +1699,13 @@ if ($action === 'mail_tracking_feed') {
                 'leadId'     => (string)($msg['leadId'] ?? ''),
                 'salonName'  => (string)($msg['salonName'] ?? ''),
                 'to'         => (string)($msg['to'] ?? ''),
-                'subject'    => (string)($msg['subject'] ?? ''),
+                'from'       => (string)($in['from'] ?? ($msg['to'] ?? '')),
+                'subject'    => (string)($in['subject'] ?? ($msg['subject'] ?? '')),
+                'snippet'    => (string)($in['snippet'] ?? ''),
                 'url'        => (string)($in['url'] ?? 'https://simplemarketingus.com/invoice'),
                 'openCount'  => (int)($msg['openCount'] ?? 0),
                 'clickCount' => (int)($msg['clickCount'] ?? 0),
+                'replyCount' => (int)($msg['replyCount'] ?? 0),
                 'at'         => $nowIso
             ];
             writeEmailTrackStatePhp($emailTrackFile, $st);
