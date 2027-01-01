@@ -831,6 +831,133 @@ if ($action === 'ai_quick_salon_eval' && $_SERVER['REQUEST_METHOD'] === 'POST') 
     exit;
 }
 
+if ($action === 'ai_salon_competitor_audit' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+    $cur = ['provider' => 'gemini_ultra', 'apiKey' => ''];
+    if (file_exists($aiCfgFile)) {
+        $dec = json_decode((string)@file_get_contents($aiCfgFile), true);
+        if (is_array($dec)) $cur = array_merge($cur, $dec);
+    }
+    $useKey = !empty($in['apiKey']) ? trim((string)$in['apiKey']) : (string)$cur['apiKey'];
+    $isGemKey = ($useKey !== '') && strpos($useKey, 'sk-') !== 0 && strpos($useKey, 'gsk_') !== 0;
+    if (!$isGemKey || !function_exists('curl_init')) {
+        echo json_encode(['ok' => false, 'noKey' => true], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    $salonName = trim((string)($in['salonName'] ?? ''));
+    $zipcode   = preg_replace('/[^0-9]/', '', (string)($in['zipcode'] ?? ''));
+    $zipcode   = substr($zipcode, 0, 5);
+    $cityState = trim((string)($in['cityState'] ?? ''));
+
+    if ($salonName === '') {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Thiếu tên tiệm Nail cần phân tích.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    $locHint = trim($cityState . ($zipcode !== '' ? " {$zipcode}" : ''));
+    $prompt = "Bạn là Chuyên gia Phân tích Thị trường & Đối thủ Google Maps ngành Tiệm Nail tại Mỹ (Simple Marketing US).\n"
+        . "Hãy sử dụng công cụ Google Search để tra cứu THỰC TẾ MỚI NHẤT về tiệm Nail mục tiêu: \"{$salonName}\""
+        . ($locHint !== '' ? " tại khu vực {$locHint}" : '')
+        . ($zipcode !== '' ? " VÀ 3 đến 5 tiệm Nail đối thủ nổi bật nhất đang hoạt động trong cùng mã Zipcode {$zipcode}." : " VÀ 3 đến 5 tiệm Nail đối thủ nổi bật nhất cùng khu vực.")
+        . "\nBẮT BUỘC trả về DUY NHẤT 1 khối JSON hợp lệ (KHÔNG thêm markdown ```json, KHÔNG thêm văn bản thừa bên ngoài JSON) theo đúng cấu trúc 5 khối chuẩn sau:\n"
+        . "{\n"
+        . "  \"target_salon\": {\n"
+        . "    \"name\": \"Tên chính xác của tiệm mục tiêu\",\n"
+        . "    \"zipcode\": \"{$zipcode}\",\n"
+        . "    \"city_state\": \"Thành phố, Bang (VD: Austin, TX)\",\n"
+        . "    \"address\": \"Địa chỉ thực tế tìm được hoặc chuỗi rỗng\",\n"
+        . "    \"phone\": \"Số điện thoại tiệm hoặc chuỗi rỗng\",\n"
+        . "    \"rating\": 4.2,\n"
+        . "    \"review_count\": 85,\n"
+        . "    \"has_website\": false,\n"
+        . "    \"website_status\": \"Có website đầy đủ / Website chưa tối ưu / Chưa tìm thấy website\",\n"
+        . "    \"website_url\": \"URL website hoặc chuỗi rỗng\",\n"
+        . "    \"praise_summary\": \"Tóm tắt ngắn gọn 1-2 câu tiếng Việt các điểm khách khen nhiều nhất từ reviews\",\n"
+        . "    \"complaint_summary\": \"Tóm tắt ngắn gọn 1-2 câu tiếng Việt các điểm khách phàn nàn nhiều nhất từ reviews\"\n"
+        . "  },\n"
+        . "  \"competitors\": [\n"
+        . "    {\n"
+        . "      \"name\": \"Tên tiệm đối thủ 1\",\n"
+        . "      \"rating\": 4.7,\n"
+        . "      \"review_count\": 310,\n"
+        . "      \"gap_note\": \"Nhận định chênh lệch ngắn gọn so với tiệm mục tiêu\"\n"
+        . "    }\n"
+        . "  ],\n"
+        . "  \"strengths\": [\"Điểm mạnh 1\", \"Điểm mạnh 2\", \"Điểm mạnh 3\"],\n"
+        . "  \"weaknesses\": [\"Lỗ hổng mất khách 1\", \"Lỗ hổng mất khách 2\", \"Lỗ hổng mất khách 3\"],\n"
+        . "  \"recommendations\": {\n"
+        . "    \"short_term_visibility\": [\"Đề xuất ngắn hạn về Review/Google Maps/Website 1\", \"Đề xuất 2\"],\n"
+        . "    \"operations_retention\": [\"Đề xuất tối ưu vận hành POS/SMS giữ khách 1\", \"Đề xuất 2\"]\n"
+        . "  },\n"
+        . "  \"cold_call_hook\": [\n"
+        . "    \"Câu mở lời 1 sát số liệu thực tế bằng tiếng Việt để Sale nói chuyện ngay với chủ tiệm\",\n"
+        . "    \"Câu mở lời 2 so sánh khéo với đối thủ cùng Zipcode để kích thích nhu cầu\"\n"
+        . "  ]\n"
+        . "}";
+
+    $body = [
+        'contents' => [['role' => 'user', 'parts' => [['text' => $prompt]]]],
+        'tools'    => [['google_search' => new stdClass()]],
+        'generationConfig' => [
+            'temperature'     => 0.2,
+            'maxOutputTokens' => 4096
+        ]
+    ];
+
+    $rawText = '';
+    $usedModel = '';
+    $sources = [];
+    foreach (['gemini-2.5-flash', 'gemini-2.0-flash'] as $mCand) {
+        $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCand . ':generateContent?key=' . urlencode($useKey));
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+            CURLOPT_POSTFIELDS     => json_encode($body),
+            CURLOPT_TIMEOUT        => 45
+        ]);
+        $respRaw = curl_exec($ch);
+        $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        if ($httpCode >= 400) continue;
+        $dec = json_decode((string)$respRaw, true);
+        if (!empty($dec['candidates'][0]['content']['parts'])) {
+            foreach ($dec['candidates'][0]['content']['parts'] as $p) {
+                if (empty($p['thought'])) $rawText .= ($p['text'] ?? '');
+            }
+            if (!empty($dec['candidates'][0]['groundingMetadata']['groundingChunks']) && is_array($dec['candidates'][0]['groundingMetadata']['groundingChunks'])) {
+                foreach ($dec['candidates'][0]['groundingMetadata']['groundingChunks'] as $gc) {
+                    if (!empty($gc['web']['uri'])) {
+                        $sources[] = [
+                            'title' => (string)($gc['web']['title'] ?? 'Google Search'),
+                            'url'   => (string)$gc['web']['uri']
+                        ];
+                    }
+                }
+            }
+            if (trim($rawText) !== '') { $usedModel = $mCand; break; }
+        }
+    }
+
+    $cleanJson = preg_replace('/^```(?:json)?\s*|\s*```$/m', '', trim($rawText));
+    $parsed = json_decode((string)$cleanJson, true);
+    if (!is_array($parsed) && preg_match('/\{[\s\S]*\}/', (string)$rawText, $jm)) {
+        $parsed = json_decode($jm[0], true);
+    }
+    if (is_array($parsed)) {
+        $parsed['grounding_sources'] = array_slice($sources, 0, 6);
+    }
+    echo json_encode([
+        'ok'        => is_array($parsed),
+        'audit'     => is_array($parsed) ? $parsed : null,
+        'modelUsed' => $usedModel,
+        'grounded'  => !empty($sources)
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 if ($action === 'salon_audits') {
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
@@ -2984,6 +3111,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $itemCare = isset($item['lastCaredAt']) ? (int)$item['lastCaredAt'] : 0;
                     if ($itemCare <= 0 && $prevCare > 0) {
                         $item['lastCaredAt'] = $prevCare;
+                    }
+
+                    // Giữ lại Cache AI Soi Tiệm & Đối Thủ Khu Vực khi nhiều máy đồng bộ
+                    if (empty($item['aiSalonCompetitorAudit']) && !empty($prev['aiSalonCompetitorAudit'])) {
+                        $item['aiSalonCompetitorAudit'] = $prev['aiSalonCompetitorAudit'];
+                    }
+                    if (empty($item['aiAuditCachedAt']) && !empty($prev['aiAuditCachedAt'])) {
+                        $item['aiAuditCachedAt'] = $prev['aiAuditCachedAt'];
                     }
 
                     // Không để bản ghi "raw" cũ ghi đè trạng thái đã chăm sóc / Closed Won
