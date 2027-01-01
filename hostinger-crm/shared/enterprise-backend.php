@@ -598,6 +598,73 @@ function simplecrmFireOutgoingWebhooks($dataDir, $eventType, $eventData, $forceT
     return ['sent' => !empty($results), 'results' => $results];
 }
 
+// ==================== 8. SALON MINI-AUDIT (AI FULL-REVIEW SWOT) & INTERACTIVE PROPOSALS ====================
+function simplecrmReadJsonMapFile($file) {
+    if (!file_exists($file)) return [];
+    $dec = json_decode((string)@file_get_contents($file), true);
+    return is_array($dec) ? $dec : [];
+}
+
+function simplecrmWriteJsonMapFile($file, $map) {
+    $fp = @fopen($file, 'c+');
+    $json = json_encode(empty($map) ? new stdClass() : $map, JSON_UNESCAPED_UNICODE);
+    if (!$fp) { @file_put_contents($file, $json); return; }
+    @flock($fp, LOCK_EX);
+    ftruncate($fp, 0);
+    rewind($fp);
+    fwrite($fp, $json);
+    fflush($fp);
+    @flock($fp, LOCK_UN);
+    fclose($fp);
+}
+
+function simplecrmSaveSalonAudit($dataDir, $auditObj) {
+    $file = $dataDir . DIRECTORY_SEPARATOR . 'salon-audits.json';
+    $map = simplecrmReadJsonMapFile($file);
+    $tok = !empty($auditObj['token']) ? preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$auditObj['token']) : bin2hex(random_bytes(12));
+    if (strlen($tok) < 10) $tok = bin2hex(random_bytes(12));
+    $auditObj['token'] = $tok;
+    $auditObj['updatedAt'] = gmdate('c');
+    if (empty($auditObj['createdAt'])) $auditObj['createdAt'] = gmdate('c');
+    $map[$tok] = $auditObj;
+    if (count($map) > 500) {
+        $map = array_slice($map, -500, null, true);
+    }
+    simplecrmWriteJsonMapFile($file, $map);
+    return $auditObj;
+}
+
+function simplecrmFindSalonAuditByToken($dataDir, $token) {
+    $tok = preg_replace('/[^a-zA-Z0-9_-]/', '', trim((string)$token));
+    if (strlen($tok) < 10) return null;
+    $map = simplecrmReadJsonMapFile($dataDir . DIRECTORY_SEPARATOR . 'salon-audits.json');
+    return (isset($map[$tok]) && is_array($map[$tok])) ? $map[$tok] : null;
+}
+
+function simplecrmSaveProposal($dataDir, $propObj) {
+    $file = $dataDir . DIRECTORY_SEPARATOR . 'salon-proposals.json';
+    $map = simplecrmReadJsonMapFile($file);
+    $tok = !empty($propObj['token']) ? preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$propObj['token']) : bin2hex(random_bytes(12));
+    if (strlen($tok) < 10) $tok = bin2hex(random_bytes(12));
+    $propObj['token'] = $tok;
+    $propObj['updatedAt'] = gmdate('c');
+    if (empty($propObj['createdAt'])) $propObj['createdAt'] = gmdate('c');
+    if (empty($propObj['status'])) $propObj['status'] = 'sent';
+    $map[$tok] = $propObj;
+    if (count($map) > 500) {
+        $map = array_slice($map, -500, null, true);
+    }
+    simplecrmWriteJsonMapFile($file, $map);
+    return $propObj;
+}
+
+function simplecrmFindProposalByToken($dataDir, $token) {
+    $tok = preg_replace('/[^a-zA-Z0-9_-]/', '', trim((string)$token));
+    if (strlen($tok) < 10) return null;
+    $map = simplecrmReadJsonMapFile($dataDir . DIRECTORY_SEPARATOR . 'salon-proposals.json');
+    return (isset($map[$tok]) && is_array($map[$tok])) ? $map[$tok] : null;
+}
+
 // ==================== 2. MULTI-USER RBAC (ADMIN / SALE / OPS) ====================
 function simplecrmPinHash($pin) {
     return hash('sha256', 'simplecrm_pin_v1:' . trim((string)$pin));

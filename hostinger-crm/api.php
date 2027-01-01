@@ -291,6 +291,161 @@ if ($action === 'mail_track_click') {
     exit;
 }
 
+// ==================== PUBLIC 1-TAP PROPOSAL ACCEPTANCE (CHỦ TIỆM KÝ DUYỆT TRÊN ĐIỆN THOẠI -> TỰ CHỐT WON + ĐỔ SANG OPS) ====================
+if ($action === 'accept_proposal' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $in = json_decode((string)file_get_contents('php://input'), true);
+    if (!is_array($in) || empty($in['token'])) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Thiếu mã xác nhận báo giá.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $tok = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$in['token']);
+    $prop = simplecrmFindProposalByToken($dataDir, $tok);
+    if (!$prop) {
+        http_response_code(404);
+        echo json_encode(['ok' => false, 'error' => 'Báo giá không tồn tại.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    if (($prop['status'] ?? '') === 'accepted') {
+        echo json_encode(['ok' => true, 'alreadyAccepted' => true], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    $signer = trim((string)($in['signatureName'] ?? ($prop['ownerName'] ?? 'Chủ tiệm')));
+    $sigData = isset($in['signatureDataUrl']) ? (string)$in['signatureDataUrl'] : '';
+    if (strlen($sigData) > 350000) $sigData = '';
+    $paidAlready = !empty($in['paidAlready']);
+    $nowIso = gmdate('c');
+
+    $prop['status']           = 'accepted';
+    $prop['acceptedAt']       = $nowIso;
+    $prop['signatureName']    = $signer;
+    $prop['signatureDataUrl'] = $sigData;
+    $prop['paidAlready']      = $paidAlready;
+    $prop['acceptedIp']       = simplecrmClientIp();
+    simplecrmSaveProposal($dataDir, $prop);
+
+    $payStatusText = $paidAlready ? 'Đã thanh toán' : 'Chờ thanh toán';
+    $leadId = trim((string)($prop['leadId'] ?? ''));
+    $normPhone = preg_replace('/\D+/', '', (string)($prop['phone'] ?? ''));
+    if (strlen($normPhone) === 11 && substr($normPhone, 0, 1) === '1') $normPhone = substr($normPhone, 1);
+    $salonName = (string)($prop['salonName'] ?? 'Tiệm Nail');
+    $pkgName   = (string)($prop['packageName'] ?? 'Gói dịch vụ');
+    $dealVal   = (float)($prop['dealValue'] ?? 0);
+
+    // 1. Tự động chuyển Lead sang Closed Won bên Sale CRM
+    $updatedLeadId = $leadId;
+    $sDbRaw = json_decode((string)@file_get_contents($dbFile), true);
+    if (!is_array($sDbRaw)) $sDbRaw = ['revision' => 1, 'updatedAt' => $nowIso, 'leads' => [], 'deletedIds' => [], 'salesTeam' => ['Leon', 'Sully']];
+    if (!isset($sDbRaw['leads']) || !is_array($sDbRaw['leads'])) $sDbRaw['leads'] = [];
+    $targetKey = '';
+    if ($leadId !== '' && isset($sDbRaw['leads'][$leadId])) {
+        $targetKey = $leadId;
+    } elseif ($normPhone !== '' && strlen($normPhone) === 10) {
+        foreach ($sDbRaw['leads'] as $lid => $lv) {
+            if (is_array($lv) && preg_replace('/\D+/', '', (string)($lv['phone'] ?? '')) === $normPhone) {
+                $targetKey = (string)$lid;
+                break;
+            }
+        }
+    }
+    if ($targetKey !== '' && isset($sDbRaw['leads'][$targetKey])) {
+        $ld = $sDbRaw['leads'][$targetKey];
+        $nextSRev = (int)($sDbRaw['revision'] ?? 1) + 1;
+        $ld['status']        = 'won';
+        $ld['wonAt']         = $nowIso;
+        $ld['dealValue']     = $dealVal > 0 ? $dealVal : (float)($ld['dealValue'] ?? 0);
+        $ld['dealPackage']   = $pkgName;
+        $ld['paymentStatus'] = $payStatusText;
+        if (!empty($salonName)) $ld['salonName'] = $salonName;
+        if (!empty($signer)) $ld['ownerName'] = $signer;
+        $ld['updatedAt']     = $nowIso;
+        $ld['updatedBy']     = 'Customer E-Sign';
+        $ld['row_version']   = max(1, (int)($ld['row_version'] ?? 1)) + 1;
+        $ld['_serverRev']    = $nextSRev;
+        if (!isset($ld['callLogs']) || !is_array($ld['callLogs'])) $ld['callLogs'] = [];
+        array_unshift($ld['callLogs'], [
+            'id'           => 'log_esign_' . time(),
+            'at'           => $nowIso,
+            'by'           => 'Digital Proposal',
+            'note'         => "✍️🎉 [Chủ tiệm tự ký duyệt trên điện thoại] {$signer} đã xác nhận gói {$pkgName} ($" . number_format($dealVal) . ") • {$payStatusText}",
+            'stageTo'      => 'won',
+            'isSystemOnly' => true
+        ]);
+        $sDbRaw['leads'][$targetKey] = $ld;
+        $sDbRaw['revision'] = $nextSRev;
+        $sDbRaw['updatedAt'] = $nowIso;
+        @file_put_contents($dbFile, json_encode($sDbRaw, JSON_UNESCAPED_UNICODE));
+        simplecrmMirrorSalesToSqlite($dataDir, $sDbRaw, [$targetKey], [], false);
+        $updatedLeadId = $targetKey;
+    }
+
+    // 2. Tự động tạo hồ sơ Onboarding bên CRM Vận Hành (/crm/ops)
+    $fDbRaw = json_decode((string)@file_get_contents($fulfillDbFile), true);
+    if (!is_array($fDbRaw)) $fDbRaw = ['revision' => 1, 'updatedAt' => $nowIso, 'clients' => [], 'deletedIds' => []];
+    if (!isset($fDbRaw['clients']) || !is_array($fDbRaw['clients'])) $fDbRaw['clients'] = [];
+    $nextFRev = (int)($fDbRaw['revision'] ?? 1) + 1;
+    $newCid = 'client_prop_' . time() . '_' . substr($tok, 0, 5);
+    $fDbRaw['clients'][$newCid] = [
+        'id'                 => $newCid,
+        'reportToken'        => bin2hex(random_bytes(12)),
+        'row_version'        => 1,
+        '_serverRev'         => $nextFRev,
+        'external_lead_id'   => $updatedLeadId,
+        'salonName'          => $salonName,
+        'ownerName'          => $signer,
+        'phone'              => (string)($prop['phone'] ?? ''),
+        'mobilePhone'        => (string)($prop['phone'] ?? ''),
+        'normalizedPhone'    => $normPhone,
+        'email'              => (string)($prop['email'] ?? ''),
+        'stateCode'          => (string)($prop['stateCode'] ?? 'CA'),
+        'packageName'        => $pkgName,
+        'billingCycle'       => (string)($prop['billingCycle'] ?? '3 tháng'),
+        'dealValue'          => $dealVal,
+        'lifetimeValue'      => $dealVal,
+        'paymentStatus'      => $payStatusText,
+        'stage'              => 'onboarding',
+        'salesRep'           => (string)($prop['salesRep'] ?? 'Leon'),
+        'salesHandoverNotes' => "✍️ Khách tự ký duyệt qua Link Báo Giá ({$signer}) lúc {$nowIso}. " . (string)($prop['customNote'] ?? ''),
+        'createdAt'          => $nowIso,
+        'startDate'          => $nowIso,
+        'lastUpdatedAt'      => $nowIso
+    ];
+    $fDbRaw['revision'] = $nextFRev;
+    $fDbRaw['updatedAt'] = $nowIso;
+    @file_put_contents($fulfillDbFile, json_encode($fDbRaw, JSON_UNESCAPED_UNICODE));
+    simplecrmMirrorFulfillToSqlite($dataDir, $fDbRaw, [$newCid], [], false);
+
+    // 3. Bắn Push Notification tức thì vào feed CRM + Outgoing Webhook (Slack / Zapier) + Audit Trail
+    $trSt = readEmailTrackStatePhp($emailTrackFile);
+    $trSt['revision'] = (int)($trSt['revision'] ?? 1) + 1;
+    $trSt['events'][] = [
+        'rev'       => $trSt['revision'],
+        'type'      => 'proposal_accepted',
+        'tid'       => 'prop_' . $tok,
+        'leadId'    => $updatedLeadId,
+        'salonName' => $salonName,
+        'to'        => (string)($prop['email'] ?? $signer),
+        'subject'   => "✍️ {$signer} vừa KÝ DUYỆT gói {$pkgName} ($" . number_format($dealVal) . ")!",
+        'snippet'   => "Trạng thái: {$payStatusText} — Đã tự động chuyển Closed Won & đổ sang CRM Vận Hành!",
+        'at'        => $nowIso
+    ];
+    writeEmailTrackStatePhp($emailTrackFile, $trSt);
+
+    simplecrmAppendAudit($dataDir, $signer, 'customer', 'proposal_accepted_auto_won', $updatedLeadId ?: $tok, "Chủ tiệm ký duyệt trực tiếp gói {$pkgName} ($" . number_format($dealVal) . ") -> Tự động chốt Closed Won & tạo hồ sơ Ops");
+    simplecrmFireOutgoingWebhooks($dataDir, 'deal_won', [
+        'title'       => "✍️🎉 KHÁCH VỪA KÝ DUYỆT BÁO GIÁ ONLINE — {$salonName}!",
+        'message'     => "Người ký: {$signer} | Gói: {$pkgName} ($" . number_format($dealVal) . ") | {$payStatusText} | Đã tự đổ sang CRM Vận Hành!",
+        'leadId'      => $updatedLeadId,
+        'salonName'   => $salonName,
+        'dealPackage' => $pkgName,
+        'dealValue'   => $dealVal
+    ]);
+
+    echo json_encode(['ok' => true, 'acceptedAt' => $nowIso, 'clientId' => $newCid], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
 $currentUser = simplecrmAuthenticateRequest($dataDir, $expectedPin);
 if ($currentUser === null) {
     http_response_code(401);
@@ -471,6 +626,168 @@ if ($action === 'outgoing_webhooks') {
         exit;
     }
     echo json_encode(['ok' => true, 'config' => $isAdminUser ? $cfg : ['enabled' => !empty($cfg['enabled'])]], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+// ==================== SALON MINI-AUDIT (AI FULL-REVIEW SWOT), PROPOSALS & EXECUTIVE FORECAST ====================
+if ($action === 'ai_analyze_reviews' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+    $cur = ['provider' => 'gemini_ultra', 'apiKey' => ''];
+    if (file_exists($aiCfgFile)) {
+        $dec = json_decode((string)@file_get_contents($aiCfgFile), true);
+        if (is_array($dec)) $cur = array_merge($cur, $dec);
+    }
+    $useKey = !empty($in['apiKey']) ? trim((string)$in['apiKey']) : (string)$cur['apiKey'];
+    $isGemKey = ($useKey !== '') && strpos($useKey, 'sk-') !== 0 && strpos($useKey, 'gsk_') !== 0;
+    if (!$isGemKey || !function_exists('curl_init')) {
+        echo json_encode(['ok' => false, 'noKey' => true], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    $salonName   = trim((string)($in['salonName'] ?? 'Nail Salon'));
+    $stateCode   = trim((string)($in['stateCode'] ?? 'US'));
+    $rating      = (float)($in['rating'] ?? 0);
+    $reviewCount = (int)($in['reviewCount'] ?? 0);
+    $hasWebsite  = !empty($in['hasWebsite']);
+    $rawReviews  = mb_substr((string)($in['rawReviewsText'] ?? ''), 0, 95000);
+
+    $prompt = "Bạn là Chuyên gia Kiểm toán Google Maps & Marketing Tiệm Nail tại Mỹ (Simple Marketing US).\n"
+        . "Hãy ĐỌC KỸ TOÀN BỘ danh sách đánh giá (reviews) của khách hàng dưới đây cho tiệm Nail \"{$salonName}\" ({$stateCode}, điểm hiện tại: {$rating}★, tổng {$reviewCount} reviews, Website: " . ($hasWebsite ? 'Có' : 'Chưa có') . ").\n"
+        . "Trả về DUY NHẤT 1 JSON hợp lệ với đúng cấu trúc sau:\n"
+        . "{\n"
+        . "  \"healthScore\": <số nguyên 0-100>,\n"
+        . "  \"missedClientsPerMonth\": <số nguyên ước lượng lượng khách mất/tháng>,\n"
+        . "  \"reviewsAnalyzedCount\": <số lượng review đã đọc>,\n"
+        . "  \"sentiment\": {\"positivePct\": <0-100>, \"neutralPct\": <0-100>, \"negativePct\": <0-100>},\n"
+        . "  \"executiveSummaryVi\": \"Tóm tắt sắc bén 2-3 câu bằng Tiếng Việt về bức tranh tổng thể của tiệm\",\n"
+        . "  \"executiveSummaryEn\": \"Sharp 2-3 sentence executive summary in English\",\n"
+        . "  \"strengths\": [{\"title\": \"Tên điểm mạnh\", \"evidence\": \"Trích dẫn thực tế ngắn từ review khách\"}],\n"
+        . "  \"weaknesses\": [{\"title\": \"Tên điểm yếu / phàn nàn lặp lại\", \"evidence\": \"Trích dẫn thực tế ngắn từ review 1-3 sao\", \"fixSuggestion\": \"Cách Simple Marketing US khắc phục cụ thể\"}],\n"
+        . "  \"actionPlan\": [\"Bước 1...\", \"Bước 2...\", \"Bước 3...\", \"Bước 4...\"],\n"
+        . "  \"salesHookVi\": \"Câu mở lời 2 câu cực thuyết phục để Sale gửi SMS/gọi chốt chủ tiệm dựa trên điểm yếu thật vừa đọc\",\n"
+        . "  \"salesHookEn\": \"2-sentence consultative sales hook in English\"\n"
+        . "}\n\n"
+        . "TOÀN BỘ REVIEWS KHÁCH HÀNG CỦA TIỆM:\n" . ($rawReviews !== '' ? $rawReviews : '(Chưa dán nội dung review chi tiết — hãy phân tích dựa trên điểm sao, tổng số review và tình trạng website của tiệm.)');
+
+    $body = [
+        'contents' => [['role' => 'user', 'parts' => [['text' => $prompt]]]],
+        'generationConfig' => [
+            'temperature'      => 0.25,
+            'maxOutputTokens'  => 4096,
+            'responseMimeType' => 'application/json'
+        ]
+    ];
+
+    $rawText = '';
+    $usedModel = '';
+    foreach (['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-pro'] as $mCand) {
+        $ch = curl_init('https://generativelanguage.googleapis.com/v1beta/models/' . $mCand . ':generateContent?key=' . urlencode($useKey));
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+            CURLOPT_POSTFIELDS     => json_encode($body),
+            CURLOPT_TIMEOUT        => 45
+        ]);
+        $respRaw = curl_exec($ch);
+        curl_close($ch);
+        $dec = json_decode((string)$respRaw, true);
+        if (!empty($dec['candidates'][0]['content']['parts'])) {
+            foreach ($dec['candidates'][0]['content']['parts'] as $p) {
+                if (empty($p['thought'])) $rawText .= ($p['text'] ?? '');
+            }
+            if (trim($rawText) !== '') { $usedModel = $mCand; break; }
+        }
+    }
+
+    $parsed = json_decode($rawText, true);
+    if (!is_array($parsed) && preg_match('/\{[\s\S]*\}/', $rawText, $jm)) {
+        $parsed = json_decode($jm[0], true);
+    }
+    echo json_encode([
+        'ok'        => is_array($parsed),
+        'analysis'  => is_array($parsed) ? $parsed : null,
+        'modelUsed' => $usedModel
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'salon_audits') {
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+        $in['createdBy'] = $currentActor;
+        $saved = simplecrmSaveSalonAudit($dataDir, $in);
+        simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'create_salon_audit', $saved['token'], 'Tạo Link Mini-Audit & AI SWOT cho ' . (string)($saved['salonName'] ?? 'Tiệm Nail'));
+        echo json_encode([
+            'ok'       => true,
+            'audit'    => $saved,
+            'auditUrl' => $publicUrl . 'audit.php?k=' . rawurlencode($saved['token']) . '&lang=vi'
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $tok = isset($_GET['token']) ? trim((string)$_GET['token']) : '';
+    echo json_encode([
+        'ok'    => true,
+        'audit' => $tok !== '' ? simplecrmFindSalonAuditByToken($dataDir, $tok) : null
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'salon_proposals') {
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+        $in['salesRep'] = !empty($in['salesRep']) ? (string)$in['salesRep'] : $currentActor;
+        $saved = simplecrmSaveProposal($dataDir, $in);
+        simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'create_proposal', $saved['token'], 'Tạo Link Báo giá ký tay cho ' . (string)($saved['salonName'] ?? 'Tiệm Nail') . ' ($' . number_format((float)($saved['dealValue'] ?? 0)) . ')');
+        echo json_encode([
+            'ok'          => true,
+            'proposal'    => $saved,
+            'proposalUrl' => $publicUrl . 'proposal.php?k=' . rawurlencode($saved['token']) . '&lang=vi'
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $tok = isset($_GET['token']) ? trim((string)$_GET['token']) : '';
+    echo json_encode([
+        'ok'       => true,
+        'proposal' => $tok !== '' ? simplecrmFindProposalByToken($dataDir, $tok) : null
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'executive_summary') {
+    if (!$isAdminUser) {
+        http_response_code(403);
+        echo json_encode(['ok' => false, 'error' => 'Chỉ tài khoản Admin mới có quyền xem Bảng Dự Báo Dòng Tiền Tổng Hợp.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $fDb = readFulfillDb($fulfillDbFile);
+    $nowTs = time();
+    $in30d = $nowTs + 30 * 86400;
+    $opsActiveCount = 0;
+    $opsExpiring30dCount = 0;
+    $opsExpiring30dValue = 0.0;
+    $opsTotalLtv = 0.0;
+    foreach (($fDb['clients'] ?? []) as $c) {
+        if (!is_array($c) || isForbiddenDemoRecordPhp($c)) continue;
+        $opsTotalLtv += (float)($c['lifetimeValue'] ?? ($c['dealValue'] ?? 0));
+        if (($c['stage'] ?? '') === 'active') {
+            $opsActiveCount++;
+            if (!empty($c['expiresAt'])) {
+                $eTs = strtotime((string)$c['expiresAt']);
+                if ($eTs && $eTs <= $in30d) {
+                    $opsExpiring30dCount++;
+                    $opsExpiring30dValue += (float)($c['dealValue'] ?? 0);
+                }
+            }
+        }
+    }
+    echo json_encode([
+        'ok'                  => true,
+        'opsActiveCount'      => $opsActiveCount,
+        'opsExpiring30dCount' => $opsExpiring30dCount,
+        'opsExpiring30dValue' => $opsExpiring30dValue,
+        'opsTotalLtv'         => $opsTotalLtv
+    ], JSON_UNESCAPED_UNICODE);
     exit;
 }
 

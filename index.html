@@ -4,16 +4,21 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0F766E" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Simple Ops" />
   <title>Simple CRM — Hậu Mãi Marketing &amp; Hệ Thống POS Tiệm Nail Mỹ (Post-Sales &amp; Client Success)</title>
   <link rel="icon" type="image/webp" href="assets/logo.webp" />
+  <link rel="apple-touch-icon" href="assets/logo.webp" />
+  <link rel="manifest" href="manifest.webmanifest" />
 
   <!-- Fonts đồng bộ 100% với Simple CRM: San Francisco (chủ đạo) + Inter & Plus Jakarta Sans -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
 
-  <!-- Tailwind CSS (Tối ưu tỉ lệ chuẩn Enterprise Business SaaS) -->
-  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Tailwind CSS Self-Hosted (Zero-CDN 100% nội bộ trên Hostinger) -->
+  <script src="vendor/tailwindcss.js?v=20270101grw1"></script>
   <script>
     tailwind.config = {
       theme: {
@@ -51,18 +56,17 @@
     };
   </script>
 
-  <link rel="stylesheet" href="css/styles.css?v=20270101opt1" />
+  <link rel="stylesheet" href="css/styles.css?v=20270101grw1" />
 
   <!-- Firebase Realtime Database SDK -->
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js"></script>
-  <script src="js/firebase-config.js?v=20270101opt1"></script>
+  <script src="js/firebase-config.js?v=20270101grw1"></script>
 
-  <!-- React 18, Lucide Icons & Babel JSX Engine -->
-  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-  <script crossorigin src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
-  <script crossorigin src="https://unpkg.com/@babel/standalone@7.26.9/babel.min.js"></script>
+  <!-- React 18 & Lucide Icons Self-Hosted (Zero-CDN — đã gỡ hoàn toàn Babel 2.8MB để tải nhanh 4x!) -->
+  <script src="vendor/react.production.min.js?v=20270101grw1"></script>
+  <script src="vendor/react-dom.production.min.js?v=20270101grw1"></script>
+  <script src="vendor/lucide.min.js?v=20270101grw1"></script>
 </head>
 <body class="text-base text-slate-900 antialiased selection:bg-teal-100 selection:text-teal-900">
   <div id="root">
@@ -75,17 +79,22 @@
   </div>
 
   <!-- Tầng 1: Danh mục gói dịch vụ, Múi giờ Mỹ & Kho Mẫu Tin Nhắn Song Ngữ -->
-  <script src="js/catalog-and-seed.js?v=20270101opt1"></script>
+  <script src="js/catalog-and-seed.js?v=20270101grw1"></script>
 
   <!-- Tầng 2: Tách biệt DataService Layer (IndexedDB + Hostinger PHP / Cloud Sync) -->
-  <script src="js/data-service.js?v=20270101opt1"></script>
+  <script src="js/data-service.js?v=20270101grw1"></script>
 
   <!-- Tầng 3: React UI Modules (5 Workspace Views, Kho Mẫu Tin Nhắn & 4-Tab Client Drawer) -->
-  <script src="js/lucide-icons.js?v=20270101opt1"></script>
-  <script src="js/modals.js?v=20270101opt1"></script>
-  <script src="js/client-drawer.js?v=20270101opt1"></script>
-  <script src="js/workspace-views.js?v=20270101opt1"></script>
-  <script src="js/templates-and-reports.js?v=20270101opt1"></script>
-  <script src="js/app.js?v=20270101opt1"></script>
+  <script src="js/lucide-icons.js?v=20270101grw1"></script>
+  <script src="js/modals.js?v=20270101grw1"></script>
+  <script src="js/client-drawer.js?v=20270101grw1"></script>
+  <script src="js/workspace-views.js?v=20270101grw1"></script>
+  <script src="js/templates-and-reports.js?v=20270101grw1"></script>
+  <script src="js/app.js?v=20270101grw1"></script>
+  <script>
+    if ('serviceWorker' in navigator && location.protocol.indexOf('http') === 0) {
+      navigator.serviceWorker.register('./sw.js').catch(function () {});
+    }
+  </script>
 </body>
 </html>

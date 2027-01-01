@@ -1,0 +1,17 @@
+{
+  "name": "Simple CRM — Hậu Mãi & Client Success",
+  "short_name": "Simple Ops",
+  "description": "CRM Vận Hành & Chăm Sóc Khách Hàng Tiệm Nail Mỹ (Onboarding, Marketing, Support, Account Manager).",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#F6F8F8",
+  "theme_color": "#0F766E",
+  "icons": [
+    {
+      "src": "assets/logo.webp",
+      "sizes": "512x512",
+      "type": "image/webp",
+      "purpose": "any maskable"
+    }
+  ]
+}
