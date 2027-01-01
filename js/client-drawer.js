@@ -69,6 +69,7 @@ window.CRMUI.runJSXModule(String.raw`
 
     // Tab 4: CRM Account Manager
     const [reportLang, setReportLang] = useState("vi");
+    const [includeLiveLinkInSms, setIncludeLiveLinkInSms] = useState(true);
     const [amCareInput, setAmCareInput] = useState("");
     const [amActor, setAmActor] = useState("AM Thảo");
     const [showRenewBox, setShowRenewBox] = useState(false);
@@ -369,21 +370,45 @@ window.CRMUI.runJSXModule(String.raw`
     };
 
     // -------------------- XỬ LÝ ACCOUNT MANAGER (TAB 4) --------------------
+    const liveReportUrlVi = DataService.buildClientReportUrl ? DataService.buildClientReportUrl(client, "vi") : "";
+    const liveReportUrlEn = DataService.buildClientReportUrl ? DataService.buildClientReportUrl(client, "en") : "";
+    const activeLiveReportUrl = reportLang === "en" ? liveReportUrlEn : liveReportUrlVi;
+
+    const handleCopyClientReportLink = async (langCode) => {
+      await DataService.ensureClientReportToken(client.id, false);
+      const url = DataService.buildClientReportUrl(client, langCode);
+      await copyTextToClipboard(url);
+      showToast(
+        langCode === "en"
+          ? "🇺🇸 Đã copy Link Báo Cáo Trực Tiếp (English) để gửi cho chủ tiệm!"
+          : "🇻🇳 Đã copy Link Báo Cáo Trực Tiếp (Tiếng Việt) để gửi SMS/Zalo!",
+        "success"
+      );
+    };
+
+    const handleRegenerateClientReportLink = async () => {
+      await DataService.ensureClientReportToken(client.id, true);
+      showToast("🔄 Đã tạo mã Link Báo Cáo mới (Link cũ đã tự động vô hiệu hóa)!", "info");
+    };
+
     const reportSmsText = (() => {
-      const bR = client.metrics.baselineRating || 0;
-      const cR = client.metrics.currentRating || bR;
-      const bRev = client.metrics.baselineReviews || 0;
-      const cRev = client.metrics.currentReviews || bRev;
+      const m = client.metrics || {};
+      const bR = Number(m.baselineRating || 0);
+      const cR = Number(m.currentRating || bR);
+      const bRev = Number(m.baselineReviews || 0);
+      const cRev = Number(m.currentReviews || bRev);
       const gainRev = Math.max(0, cRev - bRev);
       const delivSummary = (client.deliverables || [])
-        .map((d) => d.label + ": " + d.completed + "/" + d.target)
-        .join("; ");
+        .map((d) => d.label + ": " + d.completed + "/" + d.target + (d.unit ? " " + d.unit : ""))
+        .join(" | ");
+      const liveLinkLineEn = includeLiveLinkInSms && liveReportUrlEn ? "\n🔗 Live Progress Report: " + liveReportUrlEn : "";
+      const liveLinkLineVi = includeLiveLinkInSms && liveReportUrlVi ? "\n🔗 Xem báo cáo trực tiếp tại đây: " + liveReportUrlVi : "";
 
       if (reportLang === "en") {
         return (
           "Hi " +
           client.ownerName +
-          ", quick growth update for " +
+          ", here is your latest marketing update from Simple Marketing US for " +
           client.salonName +
           " (" +
           client.packageName +
@@ -395,6 +420,7 @@ window.CRMUI.runJSXModule(String.raw`
           (gainRev > 0 ? " (+" + gainRev + " new 5★ reviews!)" : "") +
           (delivSummary ? "\n✅ Deliverables: " + delivSummary : "") +
           (client.metrics.currentWebSeo ? "\n🌐 Local SEO: " + client.metrics.currentWebSeo : "") +
+          liveLinkLineEn +
           "\nLet us know if you need any menu or promo updates for this week!"
         );
       }
@@ -415,6 +441,7 @@ window.CRMUI.runJSXModule(String.raw`
         (gainRev > 0 ? " (tăng thêm +" + gainRev + " reviews 5★ mới!)" : "") +
         (delivSummary ? "\n✅ Tiến độ hạng mục: " + delivSummary : "") +
         (client.metrics.currentWebSeo ? "\n🌐 Ghi nhận SEO/Web: " + client.metrics.currentWebSeo : "") +
+        liveLinkLineVi +
         "\nTuần này tiệm mình có muốn đổi ưu đãi hay bảng giá mùa lễ nào không để tụi em cập nhật liền ạ?"
       );
     })();
@@ -1832,6 +1859,80 @@ window.CRMUI.runJSXModule(String.raw`
                     <span className="text-[13.5px] text-slate-500 font-semibold">
                       Liên hệ gần nhất: {formatDateVN(client.lastAmContactAt)} • Báo cáo gần nhất: {formatDateVN(client.lastReportSentAt)}
                     </span>
+                  </div>
+                </div>
+
+                {/* Link Báo Cáo Tiến Độ Trực Tiếp Cho Chủ Tiệm (Read-Only Live Client Report Link) */}
+                <div className="bg-white rounded-2xl border border-teal-200 p-4 space-y-3 shadow-card">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-base font-black text-slate-900">
+                        🔗 Link Báo Cáo Tiến Độ Trực Tiếp Cho Chủ Tiệm (Không cần đăng nhập)
+                      </h3>
+                      <p className="text-[13px] text-slate-500 font-medium">
+                        Trang báo cáo riêng chuẩn thương hiệu Mỹ hiển thị Điểm sao &amp; Review Trước → Sau, tiến độ sản lượng và mốc gia hạn (tự ẩn ghi chú nội bộ).
+                      </p>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg bg-teal-50 text-teal-800 border border-teal-200 text-[12px] font-extrabold">
+                      Read-Only • Song ngữ VI/EN
+                    </span>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center gap-2">
+                    <code className="flex-1 text-[12.5px] text-teal-800 font-semibold truncate">
+                      {activeLiveReportUrl || "Đang tạo đường link..."}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyClientReportLink(reportLang)}
+                      className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-teal-700 text-white text-[12.5px] font-bold shrink-0"
+                    >
+                      📋 Copy Link
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyClientReportLink("vi")}
+                      className="px-3 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-[13px] font-bold"
+                    >
+                      🇻🇳 Copy Link (Tiếng Việt)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyClientReportLink("en")}
+                      className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 text-[13px] font-bold"
+                    >
+                      🇺🇸 Copy Link (English)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await DataService.ensureClientReportToken(client.id, false);
+                        DataService.openClientReportPreview(client, reportLang);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-200 text-[13px] font-bold"
+                    >
+                      👁️ Xem trước trang báo cáo
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleRegenerateClientReportLink}
+                      className="px-3 py-1.5 rounded-lg bg-white hover:bg-rose-50 text-slate-600 hover:text-rose-700 border border-slate-200 text-[12.5px] font-bold"
+                      title="Đổi mã bảo mật mới nếu cần vô hiệu hóa link cũ"
+                    >
+                      🔄 Đổi mã link
+                    </button>
+                    <label className="inline-flex items-center gap-1.5 text-[12.5px] font-bold text-slate-700 ml-auto cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={includeLiveLinkInSms}
+                        onChange={(e) => setIncludeLiveLinkInSms(e.target.checked)}
+                        className="w-4 h-4 accent-teal-700"
+                      />
+                      <span>Đính kèm link vào mẫu SMS bên dưới</span>
+                    </label>
                   </div>
                 </div>
 

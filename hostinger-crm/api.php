@@ -57,6 +57,8 @@ if (!is_dir($dailyBackupDir)) {
     @mkdir($dailyBackupDir, 0755, true);
 }
 
+require_once $rootCrmDir . DIRECTORY_SEPARATOR . 'shared' . DIRECTORY_SEPARATOR . 'enterprise-backend.php';
+
 $OTA_MANIFEST_GH_API = 'https://api.github.com/repos/davidtranvgc-glitch/nail-fulfillment-crm/contents/hostinger-crm/ota-manifest.json';
 $OTA_MANIFEST_RAW    = 'https://raw.githubusercontent.com/davidtranvgc-glitch/nail-fulfillment-crm/main/hostinger-crm/ota-manifest.json';
 
@@ -122,18 +124,21 @@ if ($action === 'verify_pin') {
     $pinIn = isset($in['pin']) ? trim((string)$in['pin']) : (isset($_SERVER['HTTP_X_CRM_PIN']) ? trim((string)$_SERVER['HTTP_X_CRM_PIN']) : '');
     $tokIn = isset($in['token']) ? trim((string)$in['token']) : (isset($_SERVER['HTTP_X_CRM_TOKEN']) ? trim((string)$_SERVER['HTTP_X_CRM_TOKEN']) : '');
 
-    $valid = false;
-    if ($tokIn !== '' && hash_equals($expectedToken, $tokIn)) {
-        $valid = true;
-    } elseif ($pinIn !== '' && hash_equals($expectedPin, $pinIn)) {
-        $valid = true;
-    }
-
-    if ($valid) {
-        setPinAuthCookie($expectedToken, $isHttps, 2592000); // 30 ngày
+    $authUser = simplecrmResolveUserByCredential($dataDir, $expectedPin, $pinIn, $tokIn);
+    if ($authUser !== null) {
+        setPinAuthCookie($authUser['token'], $isHttps, 2592000); // 30 ngày
+        if ($pinIn !== '') {
+            simplecrmAppendAudit($dataDir, $authUser['name'], $authUser['role'], 'login', $authUser['id'], 'Đăng nhập bằng mã PIN cá nhân (' . strtoupper($authUser['role']) . ')');
+        }
         echo json_encode([
             'ok'      => true,
-            'token'   => $expectedToken,
+            'token'   => $authUser['token'],
+            'user'    => [
+                'id'      => $authUser['id'],
+                'name'    => $authUser['name'],
+                'role'    => $authUser['role'],
+                'isAdmin' => $authUser['isAdmin']
+            ],
             'buildId' => getCurrentBuildId($otaVersionFile)
         ], JSON_UNESCAPED_UNICODE);
         exit;
@@ -143,7 +148,7 @@ if ($action === 'verify_pin') {
     http_response_code(401);
     echo json_encode([
         'ok'    => false,
-        'error' => 'Mã PIN nội bộ không chính xác.'
+        'error' => 'Mã PIN nhân viên không chính xác hoặc tài khoản đã bị khóa.'
     ], JSON_UNESCAPED_UNICODE);
     exit;
 }
@@ -264,28 +269,148 @@ if ($action === 'mail_track_click') {
     exit;
 }
 
-function isRequestAuthenticated($expectedPin, $expectedToken) {
-    $hdrToken = isset($_SERVER['HTTP_X_CRM_TOKEN']) ? trim((string)$_SERVER['HTTP_X_CRM_TOKEN']) : '';
-    if ($hdrToken !== '' && hash_equals($expectedToken, $hdrToken)) return true;
-
-    $hdrPin = isset($_SERVER['HTTP_X_CRM_PIN']) ? trim((string)$_SERVER['HTTP_X_CRM_PIN']) : '';
-    if ($hdrPin !== '' && hash_equals($expectedPin, $hdrPin)) return true;
-
-    $cookieTok = isset($_COOKIE['simple_crm_auth']) ? trim((string)$_COOKIE['simple_crm_auth']) : '';
-    if ($cookieTok !== '' && hash_equals($expectedToken, $cookieTok)) return true;
-
-    $qTok = isset($_GET['auth_token']) ? trim((string)$_GET['auth_token']) : '';
-    if ($qTok !== '' && hash_equals($expectedToken, $qTok)) return true;
-
-    return false;
-}
-
-if (!isRequestAuthenticated($expectedPin, $expectedToken)) {
+$currentUser = simplecrmAuthenticateRequest($dataDir, $expectedPin);
+if ($currentUser === null) {
     http_response_code(401);
     echo json_encode([
         'ok'          => false,
         'pinRequired' => true,
         'error'       => 'Yêu cầu mở khóa Mã PIN nội bộ để đồng bộ dữ liệu.'
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+$currentActor = $currentUser['name'];
+$currentRole  = $currentUser['role'];
+$isAdminUser  = !empty($currentUser['isAdmin']);
+
+// ==================== RBAC ENDPOINTS (WHOAMI • USERS • AUDIT TRAIL) ====================
+if ($action === 'whoami') {
+    echo json_encode([
+        'ok'            => true,
+        'storageEngine' => simplecrmHasSqlite() ? 'sqlite_wal' : 'json_locked',
+        'user'          => [
+            'id'      => $currentUser['id'],
+            'name'    => $currentUser['name'],
+            'role'    => $currentUser['role'],
+            'isAdmin' => $isAdminUser
+        ]
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'rbac_users') {
+    $users = simplecrmReadRbacUsers($dataDir, $expectedPin);
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        if (!$isAdminUser) {
+            http_response_code(403);
+            echo json_encode(['ok' => false, 'error' => 'Chỉ tài khoản Admin mới có quyền quản lý phân quyền nhân sự.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
+        $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+        $op = (string)($in['op'] ?? 'upsert');
+        if ($op === 'upsert') {
+            $uId   = trim((string)($in['id'] ?? ''));
+            $uName = trim((string)($in['name'] ?? ''));
+            $uRole = in_array(($in['role'] ?? 'sale'), ['admin', 'sale', 'ops'], true) ? (string)$in['role'] : 'sale';
+            $uPin  = preg_replace('/\D+/', '', (string)($in['pin'] ?? ''));
+            if ($uName === '') {
+                http_response_code(400);
+                echo json_encode(['ok' => false, 'error' => 'Vui lòng nhập tên nhân viên.'], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+            $foundIdx = -1;
+            if ($uId !== '') {
+                foreach ($users as $idx => $u) {
+                    if (($u['id'] ?? '') === $uId) { $foundIdx = $idx; break; }
+                }
+            }
+            if ($foundIdx < 0 && strlen($uPin) !== 6) {
+                http_response_code(400);
+                echo json_encode(['ok' => false, 'error' => 'Mã PIN nhân viên mới phải gồm đúng 6 chữ số.'], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
+            $newHash = (strlen($uPin) === 6) ? simplecrmPinHash($uPin) : '';
+            if ($newHash !== '') {
+                foreach ($users as $idx => $u) {
+                    if ($idx !== $foundIdx && !empty($u['pinHash']) && hash_equals((string)$u['pinHash'], $newHash)) {
+                        http_response_code(400);
+                        echo json_encode(['ok' => false, 'error' => 'Mã PIN 6 số này đã được gán cho tài khoản khác. Vui lòng chọn mã PIN khác.'], JSON_UNESCAPED_UNICODE);
+                        exit;
+                    }
+                }
+            }
+            if ($foundIdx >= 0) {
+                if (!empty($users[$foundIdx]['protected']) && $uRole !== 'admin') {
+                    http_response_code(400);
+                    echo json_encode(['ok' => false, 'error' => 'Không thể hạ quyền tài khoản Admin gốc.'], JSON_UNESCAPED_UNICODE);
+                    exit;
+                }
+                $users[$foundIdx]['name'] = $uName;
+                $users[$foundIdx]['role'] = $uRole;
+                if ($newHash !== '') $users[$foundIdx]['pinHash'] = $newHash;
+                simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'rbac_update_user', $users[$foundIdx]['id'], "Cập nhật tài khoản {$uName} ({$uRole})" . ($newHash !== '' ? ' + đổi mã PIN' : ''));
+            } else {
+                $newId = 'usr_' . time() . '_' . substr(md5($uName . mt_rand()), 0, 5);
+                $users[] = [
+                    'id'        => $newId,
+                    'name'      => $uName,
+                    'role'      => $uRole,
+                    'pinHash'   => $newHash,
+                    'active'    => true,
+                    'protected' => false,
+                    'createdAt' => gmdate('c')
+                ];
+                simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'rbac_create_user', $newId, "Tạo tài khoản mới {$uName} ({$uRole})");
+            }
+            simplecrmWriteRbacUsers($dataDir, $users);
+        } elseif ($op === 'toggle_active' || $op === 'delete') {
+            $uId = trim((string)($in['id'] ?? ''));
+            foreach ($users as $idx => $u) {
+                if (($u['id'] ?? '') === $uId) {
+                    if (!empty($u['protected'])) {
+                        http_response_code(400);
+                        echo json_encode(['ok' => false, 'error' => 'Không thể khóa hoặc xóa tài khoản Admin gốc.'], JSON_UNESCAPED_UNICODE);
+                        exit;
+                    }
+                    if ($op === 'delete') {
+                        $delName = $u['name'] ?? $uId;
+                        array_splice($users, $idx, 1);
+                        simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'rbac_delete_user', $uId, "Xóa tài khoản {$delName}");
+                    } else {
+                        $users[$idx]['active'] = empty($u['active']);
+                        $stTxt = $users[$idx]['active'] ? 'Mở khóa' : 'Tạm khóa';
+                        simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'rbac_toggle_user', $uId, "{$stTxt} tài khoản " . ($u['name'] ?? $uId));
+                    }
+                    simplecrmWriteRbacUsers($dataDir, $users);
+                    break;
+                }
+            }
+        }
+    }
+    echo json_encode([
+        'ok'          => true,
+        'currentUser' => [
+            'id'      => $currentUser['id'],
+            'name'    => $currentUser['name'],
+            'role'    => $currentUser['role'],
+            'isAdmin' => $isAdminUser
+        ],
+        'users'       => $isAdminUser ? simplecrmSanitizeUsersForAdmin($users) : []
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'audit_log') {
+    if (!$isAdminUser) {
+        http_response_code(403);
+        echo json_encode(['ok' => false, 'error' => 'Chỉ tài khoản Admin mới có quyền xem Nhật ký kiểm soát hệ thống.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $lim = isset($_GET['limit']) ? (int)$_GET['limit'] : 120;
+    echo json_encode([
+        'ok'   => true,
+        'logs' => simplecrmReadAuditLogs($dataDir, $lim)
     ], JSON_UNESCAPED_UNICODE);
     exit;
 }
@@ -613,59 +738,13 @@ function runOtaSyncIfAvailable($rootCrmDir, $otaVersionFile, $otaStateFile, $ghA
     ];
 }
 
-// ==================== 4. SAO LƯU TỰ ĐỘNG 90 NGÀY (CẢ SALE & VẬN HÀNH) ====================
+// ==================== 4. SAO LƯU TỰ ĐỘNG 30 NGÀY NÉN .JSON.GZ (CẢ SALE & VẬN HÀNH) ====================
 function saveDailyBackupPhp($dailyDir, $salesDb, $fulfillDb = null) {
-    $today = date('Y-m-d');
-    $file = $dailyDir . DIRECTORY_SEPARATOR . 'SimpleCRM-Backup-' . $today . '.json';
-    $leadsArr = (isset($salesDb['leads']) && is_array($salesDb['leads'])) ? $salesDb['leads'] : [];
-    $leadsCount = count($leadsArr);
-    $wonCount = 0;
-    $rev = 0;
-    foreach ($leadsArr as $l) {
-        if (is_array($l) && ($l['status'] ?? '') === 'won') {
-            $wonCount++;
-            $rev += (float)($l['dealValue'] ?? 0);
-        }
-    }
-    $clientsArr = ($fulfillDb && isset($fulfillDb['clients']) && is_array($fulfillDb['clients'])) ? $fulfillDb['clients'] : [];
-    $snap = [
-        'date'               => $today,
-        'savedAt'            => gmdate('c'),
-        'revision'           => (int)($salesDb['revision'] ?? 1),
-        'fulfillmentRev'     => (int)($fulfillDb['revision'] ?? 0),
-        'leadsCount'         => $leadsCount,
-        'wonCount'           => $wonCount,
-        'fulfillmentCount'   => count($clientsArr),
-        'totalRevenue'       => $rev,
-        'salesTeam'          => $salesDb['salesTeam'] ?? ['Leon', 'Sully'],
-        'leads'              => empty($leadsArr) ? new stdClass() : $leadsArr,
-        'deletedIds'         => empty($salesDb['deletedIds']) ? new stdClass() : $salesDb['deletedIds'],
-        'fulfillmentClients' => empty($clientsArr) ? new stdClass() : $clientsArr
-    ];
-    @file_put_contents($file, json_encode($snap, JSON_UNESCAPED_UNICODE));
+    simplecrmSaveDailySnapshot($dailyDir, $salesDb, $fulfillDb);
 }
 
 function listDailyBackupsPhp($dailyDir) {
-    $files = glob($dailyDir . DIRECTORY_SEPARATOR . 'SimpleCRM-Backup-*.json') ?: [];
-    rsort($files);
-    $out = [];
-    foreach (array_slice($files, 0, 90) as $fp) {
-        $base = basename($fp, '.json');
-        $dateStr = str_replace('SimpleCRM-Backup-', '', $base);
-        $dec = json_decode((string)@file_get_contents($fp), true) ?: [];
-        $out[] = [
-            'date'             => $dateStr,
-            'filename'         => basename($fp),
-            'sizeBytes'        => (int)@filesize($fp),
-            'updatedAt'        => gmdate('c', (int)@filemtime($fp)),
-            'leadsCount'       => (int)($dec['leadsCount'] ?? 0),
-            'wonCount'         => (int)($dec['wonCount'] ?? 0),
-            'fulfillmentCount' => (int)($dec['fulfillmentCount'] ?? 0),
-            'totalRevenue'     => (float)($dec['totalRevenue'] ?? 0),
-            'revision'         => (int)($dec['revision'] ?? 0)
-        ];
-    }
-    return $out;
+    return simplecrmListDailyBackups($dailyDir);
 }
 
 // ==================== 5. ĐỒNG BỘ NGƯỢC TỪ VẬN HÀNH (/crm/ops) VỀ SALE (/crm/sale) ====================
@@ -1063,6 +1142,14 @@ if ($action === 'ping') {
         'ok'                  => true,
         'app'                 => 'SimpleCRMSuite',
         'mode'                => 'server_php',
+        'storageEngine'       => simplecrmHasSqlite() ? 'sqlite_wal' : 'json_locked',
+        'deltaSyncSupported'  => true,
+        'currentUser'         => [
+            'id'      => $currentUser['id'],
+            'name'    => $currentUser['name'],
+            'role'    => $currentUser['role'],
+            'isAdmin' => $isAdminUser
+        ],
         'hasFulfillmentSync'  => true,
         'revision'            => (int)$sDb['revision'],
         'fulfillmentRevision' => (int)$fDb['revision'],
@@ -1105,15 +1192,22 @@ if ($action === 'fulfillment_sync') {
         $nowIso = gmdate('c');
         $reverseSnapshots = [];
 
-        $fState = mutateJsonLocked($fulfillDbFile, defaultFulfillDb(), function (&$fDb) use ($payload, $pAct, $nowIso, &$reverseSnapshots) {
+        $changedClientIds = [];
+        $deletedClientIds = [];
+        $didClearAllOps = false;
+        $fState = mutateJsonLocked($fulfillDbFile, defaultFulfillDb(), function (&$fDb) use ($payload, $pAct, $nowIso, &$reverseSnapshots, &$changedClientIds, &$deletedClientIds, &$didClearAllOps, $isAdminUser) {
             $changed = false;
+            $nextRev = (int)($fDb['revision'] ?? 1) + 1;
             if ($pAct === 'clear_all') {
+                if (!$isAdminUser) return false;
                 foreach (array_keys($fDb['clients']) as $cid) {
                     $fDb['deletedIds'][(string)$cid] = $nowIso;
+                    $deletedClientIds[] = (string)$cid;
                 }
                 $fDb['clients'] = [];
-                $fDb['revision'] = (int)($fDb['revision'] ?? 1) + 1;
+                $fDb['revision'] = $nextRev;
                 $fDb['updatedAt'] = $nowIso;
+                $didClearAllOps = true;
                 return true;
             }
 
@@ -1123,6 +1217,7 @@ if ($action === 'fulfillment_sync') {
                     if ($idStr !== '') {
                         $fDb['deletedIds'][$idStr] = $nowIso;
                         unset($fDb['clients'][$idStr]);
+                        $deletedClientIds[] = $idStr;
                         $changed = true;
                     }
                 }
@@ -1133,6 +1228,7 @@ if ($action === 'fulfillment_sync') {
                 if (isForbiddenDemoRecordPhp($fDb['clients'][$ek], (string)$ek)) {
                     $fDb['deletedIds'][(string)$ek] = $nowIso;
                     unset($fDb['clients'][$ek]);
+                    $deletedClientIds[] = (string)$ek;
                     $changed = true;
                 }
             }
@@ -1144,10 +1240,14 @@ if ($action === 'fulfillment_sync') {
                     if (isForbiddenDemoRecordPhp($client, $cid)) {
                         $fDb['deletedIds'][$cid] = $nowIso;
                         unset($fDb['clients'][$cid]);
+                        $deletedClientIds[] = $cid;
                         $changed = true;
                         continue;
                     }
                     unset($fDb['deletedIds'][$cid]);
+                    if (empty($client['reportToken'])) {
+                        $client['reportToken'] = bin2hex(random_bytes(12));
+                    }
 
                     if (isset($fDb['clients'][$cid]) && is_array($fDb['clients'][$cid])) {
                         $existing = $fDb['clients'][$cid];
@@ -1173,33 +1273,45 @@ if ($action === 'fulfillment_sync') {
                         });
                         $mergedClient = array_merge($older, $newer);
                         $mergedClient['logs'] = $mergedLogs;
+                        $mergedClient['row_version'] = max((int)($existing['row_version'] ?? 1), (int)($client['row_version'] ?? 1)) + 1;
+                        $mergedClient['_serverRev'] = $nextRev;
                         $fDb['clients'][$cid] = $mergedClient;
                         $reverseSnapshots[] = buildReverseSnapshotFromClientPhp($mergedClient);
                     } else {
+                        $client['row_version'] = max(1, (int)($client['row_version'] ?? 1));
+                        $client['_serverRev'] = $nextRev;
                         $fDb['clients'][$cid] = $client;
                         $reverseSnapshots[] = buildReverseSnapshotFromClientPhp($client);
                     }
+                    $changedClientIds[] = $cid;
                     $changed = true;
                 }
             }
 
             if ($changed) {
-                $fDb['revision'] = (int)($fDb['revision'] ?? 1) + 1;
+                $fDb['revision'] = $nextRev;
                 $fDb['updatedAt'] = $nowIso;
             }
             return $changed;
         });
 
+        simplecrmMirrorFulfillToSqlite($dataDir, $fState, $changedClientIds, $deletedClientIds, $didClearAllOps);
+        if (!empty($deletedClientIds)) {
+            simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'ops_delete_client', implode(',', array_slice($deletedClientIds, 0, 5)), 'Xóa ' . count($deletedClientIds) . ' hồ sơ khách hàng Vận hành');
+        }
+
         // Đồng bộ ngược tiến độ Vận hành / Thanh toán / Upsell sang bảng CRM Sale ngay trên Server!
         if (!empty($reverseSnapshots)) {
             applyReverseSnapshotsToSalesDb($dbFile, $reverseSnapshots);
             $sDbNow = readSharedDb($dbFile);
+            simplecrmMirrorSalesToSqlite($dataDir, $sDbNow, array_keys($sDbNow['leads']), [], false);
             saveDailyBackupPhp($dailyBackupDir, $sDbNow, $fState);
         }
 
         echo json_encode([
-            'ok'       => true,
-            'revision' => (int)($fState['revision'] ?? 1)
+            'ok'            => true,
+            'revision'      => (int)($fState['revision'] ?? 1),
+            'storageEngine' => simplecrmHasSqlite() ? 'sqlite_wal' : 'json_locked'
         ], JSON_UNESCAPED_UNICODE);
         exit;
     }
@@ -1596,6 +1708,11 @@ if ($action === 'commission_settings') {
         'updatedAt'         => gmdate('c')
     ];
     if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        if (!$isAdminUser) {
+            http_response_code(403);
+            echo json_encode(['ok' => false, 'error' => 'Chỉ tài khoản Admin mới được phép chỉnh sửa cài đặt hoa hồng.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
         $in = json_decode((string)file_get_contents('php://input'), true);
         if (is_array($in)) {
             $saveObj = [
@@ -1606,6 +1723,7 @@ if ($action === 'commission_settings') {
                 'updatedAt'         => gmdate('c')
             ];
             @file_put_contents($commCfgFile, json_encode($saveObj, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+            simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'commission_update', 'commission_settings', "Cập nhật hoa hồng mặc định {$saveObj['defaultRatePct']}% • Mục tiêu \${$saveObj['monthlyGoalUsd']}");
             echo json_encode(['ok' => true, 'settings' => $saveObj], JSON_UNESCAPED_UNICODE);
             exit;
         }
@@ -1657,10 +1775,16 @@ if ($action === 'daily_backups') {
     $sDb = readSharedDb($dbFile);
     $fDb = readFulfillDb($fulfillDbFile);
     if ($_SERVER['REQUEST_METHOD'] === 'GET' && !empty($_GET['download'])) {
+        if (!$isAdminUser) {
+            http_response_code(403);
+            echo json_encode(['ok' => false, 'error' => 'Chỉ tài khoản Admin mới được phép tải bản sao lưu hệ thống.'], JSON_UNESCAPED_UNICODE);
+            exit;
+        }
         $dlDate = preg_replace('/[^0-9\-]/', '', (string)$_GET['download']);
-        $dlFile = $dailyBackupDir . DIRECTORY_SEPARATOR . 'SimpleCRM-Backup-' . $dlDate . '.json';
-        if (file_exists($dlFile)) {
-            echo file_get_contents($dlFile);
+        $rawJson = simplecrmReadDailyBackupJson($dailyBackupDir, $dlDate);
+        if ($rawJson !== null) {
+            simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'backup_download', $dlDate, "Tải xuống bản sao lưu ngày {$dlDate}");
+            echo $rawJson;
             exit;
         }
     }
@@ -1668,10 +1792,15 @@ if ($action === 'daily_backups') {
         $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
         $bAct = (string)($in['action'] ?? 'snapshot_now');
         if ($bAct === 'restore' && !empty($in['date'])) {
+            if (!$isAdminUser) {
+                http_response_code(403);
+                echo json_encode(['ok' => false, 'error' => 'Chỉ tài khoản Admin mới có quyền khôi phục dữ liệu từ bản sao lưu.'], JSON_UNESCAPED_UNICODE);
+                exit;
+            }
             $rDate = preg_replace('/[^0-9\-]/', '', (string)$in['date']);
-            $rFile = $dailyBackupDir . DIRECTORY_SEPARATOR . 'SimpleCRM-Backup-' . $rDate . '.json';
-            if (file_exists($rFile)) {
-                $rData = json_decode((string)file_get_contents($rFile), true);
+            $rJson = simplecrmReadDailyBackupJson($dailyBackupDir, $rDate);
+            if ($rJson !== null) {
+                $rData = json_decode($rJson, true);
                 if (is_array($rData) && isset($rData['leads'])) {
                     $sDb = mutateJsonLocked($dbFile, defaultSalesDb(), function (&$state) use ($rData) {
                         $state['leads'] = is_array($rData['leads']) ? $rData['leads'] : [];
@@ -1681,6 +1810,7 @@ if ($action === 'daily_backups') {
                         $state['updatedAt'] = gmdate('c');
                         return true;
                     });
+                    simplecrmMirrorSalesToSqlite($dataDir, $sDb, [], [], true);
                 }
                 if (is_array($rData) && isset($rData['fulfillmentClients']) && is_array($rData['fulfillmentClients'])) {
                     $fDb = mutateJsonLocked($fulfillDbFile, defaultFulfillDb(), function (&$fState) use ($rData) {
@@ -1689,12 +1819,21 @@ if ($action === 'daily_backups') {
                         $fState['updatedAt'] = gmdate('c');
                         return true;
                     });
+                    simplecrmMirrorFulfillToSqlite($dataDir, $fDb, [], [], true);
                 }
+                simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'backup_restore', $rDate, "Khôi phục toàn bộ dữ liệu CRM về bản sao lưu ngày {$rDate}");
             }
         }
     }
     saveDailyBackupPhp($dailyBackupDir, $sDb, $fDb);
-    echo json_encode(['ok' => true, 'today' => date('Y-m-d'), 'revision' => (int)$sDb['revision'], 'backups' => listDailyBackupsPhp($dailyBackupDir)], JSON_UNESCAPED_UNICODE);
+    echo json_encode([
+        'ok'            => true,
+        'today'         => date('Y-m-d'),
+        'revision'      => (int)$sDb['revision'],
+        'retentionDays' => 30,
+        'compressed'    => function_exists('gzencode'),
+        'backups'       => listDailyBackupsPhp($dailyBackupDir)
+    ], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
@@ -2057,13 +2196,17 @@ if ($action === 'ai_chat' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     exit;
 }
 
-// --- MẶC ĐỊNH: ĐỒNG BỘ CRM SALE COLD CALL (action === 'sync') ---
+// --- MẶC ĐỊNH: ĐỒNG BỘ CRM SALE COLD CALL (action === 'sync' • SQLite WAL Delta Sync + Row-Version Optimistic Locking) ---
 if ($_SERVER['REQUEST_METHOD'] === 'GET') {
-    $since = isset($_GET['since']) ? (int)$_GET['since'] : 0;
+    $since     = isset($_GET['since']) ? (int)$_GET['since'] : 0;
+    $wantDelta = !empty($_GET['delta']) && $since > 0;
     $db = readSharedDb($dbFile);
+    $engineName = simplecrmHasSqlite() ? 'sqlite_wal' : 'json_locked';
     $srvInfo = [
         'ok'                 => true,
         'mode'               => 'server_php',
+        'storageEngine'      => $engineName,
+        'deltaSyncSupported' => true,
         'hasFulfillmentSync' => true,
         'revision'           => (int)$db['revision'],
         'buildId'            => getCurrentBuildId($otaVersionFile),
@@ -2071,23 +2214,45 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
     ];
     if ($since > 0 && $since >= (int)$db['revision']) {
         echo json_encode([
-            'ok'         => true,
-            'upToDate'   => true,
-            'revision'   => (int)$db['revision'],
-            'serverInfo' => $srvInfo
+            'ok'            => true,
+            'upToDate'      => true,
+            'isDelta'       => $wantDelta,
+            'storageEngine' => $engineName,
+            'revision'      => (int)$db['revision'],
+            'serverInfo'    => $srvInfo
         ], JSON_UNESCAPED_UNICODE);
         exit;
     }
 
+    if ($wantDelta) {
+        $delta = simplecrmQuerySalesDelta($dataDir, $db, $since);
+        echo json_encode([
+            'ok'            => true,
+            'upToDate'      => false,
+            'isDelta'       => true,
+            'storageEngine' => $delta['engine'],
+            'revision'      => (int)$db['revision'],
+            'updatedAt'     => isset($db['updatedAt']) ? $db['updatedAt'] : gmdate('c'),
+            'leads'         => empty($delta['leads']) ? new stdClass() : $delta['leads'],
+            'deletedIds'    => empty($delta['deletedIds']) ? new stdClass() : $delta['deletedIds'],
+            'salesTeam'     => isset($db['salesTeam']) ? $db['salesTeam'] : ['Leon', 'Sully'],
+            'serverInfo'    => $srvInfo
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    simplecrmEnsureSqliteHydratedSales($dataDir, $db);
     echo json_encode([
-        'ok'         => true,
-        'upToDate'   => false,
-        'revision'   => (int)$db['revision'],
-        'updatedAt'  => isset($db['updatedAt']) ? $db['updatedAt'] : gmdate('c'),
-        'leads'      => empty($db['leads']) ? new stdClass() : $db['leads'],
-        'deletedIds' => empty($db['deletedIds']) ? new stdClass() : $db['deletedIds'],
-        'salesTeam'  => isset($db['salesTeam']) ? $db['salesTeam'] : ['Leon', 'Sully'],
-        'serverInfo' => $srvInfo
+        'ok'            => true,
+        'upToDate'      => false,
+        'isDelta'       => false,
+        'storageEngine' => $engineName,
+        'revision'      => (int)$db['revision'],
+        'updatedAt'     => isset($db['updatedAt']) ? $db['updatedAt'] : gmdate('c'),
+        'leads'         => empty($db['leads']) ? new stdClass() : $db['leads'],
+        'deletedIds'    => empty($db['deletedIds']) ? new stdClass() : $db['deletedIds'],
+        'salesTeam'     => isset($db['salesTeam']) ? $db['salesTeam'] : ['Leon', 'Sully'],
+        'serverInfo'    => $srvInfo
     ], JSON_UNESCAPED_UNICODE);
     exit;
 }
@@ -2095,16 +2260,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $payload = json_decode((string)file_get_contents('php://input'), true);
     $nowIso = gmdate('c');
+    $changedLeadIds = [];
+    $deletedLeadIds = [];
+    $didResetAll = false;
+    $conflictsMerged = 0;
+    $mergedRowsOut = [];
+    $auditEvents = [];
 
-    $updatedSalesDb = mutateJsonLocked($dbFile, defaultSalesDb(), function (&$db) use ($payload, $nowIso) {
+    if (is_array($payload) && (($payload['action'] ?? '') === 'reset') && !$isAdminUser) {
+        http_response_code(403);
+        echo json_encode(['ok' => false, 'error' => 'Chỉ tài khoản Admin mới được phép Reset toàn bộ kho dữ liệu.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    $updatedSalesDb = mutateJsonLocked($dbFile, defaultSalesDb(), function (&$db) use ($payload, $nowIso, &$changedLeadIds, &$deletedLeadIds, &$didResetAll, &$conflictsMerged, &$mergedRowsOut, &$auditEvents, $isAdminUser) {
         if (!is_array($payload)) return false;
         $act = isset($payload['action']) ? (string)$payload['action'] : 'push';
+        $nextRev = (int)($db['revision'] ?? 1) + 1;
 
         if ($act === 'reset') {
             $db['leads'] = [];
             $db['deletedIds'] = [];
-            $db['revision'] = (int)($db['revision'] ?? 1) + 1;
+            $db['revision'] = $nextRev;
             $db['updatedAt'] = $nowIso;
+            $didResetAll = true;
+            $auditEvents[] = ['action' => 'factory_reset', 'target' => 'all_leads', 'summary' => 'Khôi phục kho dữ liệu Sale về mặc định gốc'];
             return true;
         }
 
@@ -2113,10 +2293,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             foreach ($payload['deletedIds'] as $delId) {
                 $idStr = trim((string)$delId);
                 if ($idStr !== '') {
+                    if (!$isAdminUser && strpos($idStr, 'DEMO_') !== 0) {
+                        continue; // Sale không được xóa dữ liệu khách hàng thật trên máy chủ
+                    }
                     $db['deletedIds'][$idStr] = $nowIso;
                     unset($db['leads'][$idStr]);
+                    $deletedLeadIds[] = $idStr;
                     $changed = true;
                 }
+            }
+            if (!empty($deletedLeadIds)) {
+                $auditEvents[] = ['action' => 'lead_delete', 'target' => implode(',', array_slice($deletedLeadIds, 0, 5)), 'summary' => 'Xóa ' . count($deletedLeadIds) . ' hồ sơ khách hàng'];
             }
         }
 
@@ -2125,6 +2312,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (isForbiddenDemoRecordPhp($db['leads'][$ek], (string)$ek)) {
                 $db['deletedIds'][(string)$ek] = $nowIso;
                 unset($db['leads'][$ek]);
+                $deletedLeadIds[] = (string)$ek;
                 $changed = true;
             }
         }
@@ -2136,14 +2324,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (isForbiddenDemoRecordPhp($item, $idStr)) {
                     $db['deletedIds'][$idStr] = $nowIso;
                     unset($db['leads'][$idStr]);
+                    $deletedLeadIds[] = $idStr;
                     $changed = true;
                     continue;
                 }
                 unset($db['deletedIds'][$idStr]);
 
-                // Gộp thông minh với bản ghi hiện có trên Server để không mất lịch sử cuộc gọi & huy hiệu tiến độ Vận Hành
+                $prevVersion = 0;
+                $incomingVersion = (int)($item['row_version'] ?? 0);
+
+                // Gộp thông minh + Optimistic Locking (row_version) để 3–5 người làm song song không bao giờ ghi đè mất dữ liệu
                 if (isset($db['leads'][$idStr]) && is_array($db['leads'][$idStr])) {
                     $prev = $db['leads'][$idStr];
+                    $prevVersion = max(1, (int)($prev['row_version'] ?? 1));
+                    $wasWon = (($prev['status'] ?? '') === 'won');
+
+                    if ($incomingVersion > 0 && $incomingVersion < $prevVersion) {
+                        $conflictsMerged++;
+                        // Gộp các trường rỗng từ bản mới hơn trên Server để không ghi đè dữ liệu đồng nghiệp vừa nhập
+                        foreach (['salonName', 'ownerName', 'email', 'address', 'zipCode', 'city', 'dealPackage', 'paymentStatus'] as $fk) {
+                            if ((!isset($item[$fk]) || $item[$fk] === '') && !empty($prev[$fk])) {
+                                $item[$fk] = $prev[$fk];
+                            }
+                        }
+                    }
+
+                    if (!$isAdminUser && isset($prev['customCommissionAmount'])) {
+                        $item['customCommissionAmount'] = $prev['customCommissionAmount'];
+                    }
+
                     if (!empty($prev['fulfillment']) && empty($item['fulfillment'])) {
                         $item['fulfillment'] = $prev['fulfillment'];
                     } elseif (!empty($prev['fulfillment']) && !empty($item['fulfillment'])) {
@@ -2206,9 +2415,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $item['status'] = $prev['status'];
                         }
                     }
+
+                    if (!$wasWon && (($item['status'] ?? '') === 'won')) {
+                        $valStr = '$' . number_format((float)($item['dealValue'] ?? 0));
+                        $salStr = (string)($item['salonName'] ?: ($item['phone'] ?? $idStr));
+                        $auditEvents[] = ['action' => 'deal_won', 'target' => $idStr, 'summary' => "Chốt đơn Closed Won: {$salStr} ({$valStr})"];
+                    }
+                } elseif (($item['status'] ?? '') === 'won') {
+                    $valStr = '$' . number_format((float)($item['dealValue'] ?? 0));
+                    $salStr = (string)($item['salonName'] ?: ($item['phone'] ?? $idStr));
+                    $auditEvents[] = ['action' => 'deal_won', 'target' => $idStr, 'summary' => "Chốt đơn Closed Won: {$salStr} ({$valStr})"];
                 }
 
+                $item['row_version'] = max($prevVersion, $incomingVersion) + 1;
+                $item['_serverRev']  = $nextRev;
                 $db['leads'][$idStr] = $item;
+                $changedLeadIds[]    = $idStr;
+                if ($incomingVersion > 0 && $incomingVersion < $prevVersion) {
+                    $mergedRowsOut[$idStr] = $item;
+                }
                 $changed = true;
             }
         }
@@ -2219,18 +2444,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         if ($changed) {
-            $db['revision'] = (int)($db['revision'] ?? 1) + 1;
+            $db['revision'] = $nextRev;
             $db['updatedAt'] = $nowIso;
         }
         return $changed;
     });
 
+    simplecrmMirrorSalesToSqlite($dataDir, $updatedSalesDb, $changedLeadIds, $deletedLeadIds, $didResetAll);
+    foreach (array_slice($auditEvents, 0, 10) as $ae) {
+        simplecrmAppendAudit($dataDir, $currentActor, $currentRole, $ae['action'], $ae['target'], $ae['summary']);
+    }
+
     $fDbNow = readFulfillDb($fulfillDbFile);
     saveDailyBackupPhp($dailyBackupDir, $updatedSalesDb, $fDbNow);
 
     echo json_encode([
-        'ok'       => true,
-        'revision' => (int)($updatedSalesDb['revision'] ?? 1)
+        'ok'              => true,
+        'revision'        => (int)($updatedSalesDb['revision'] ?? 1),
+        'storageEngine'   => simplecrmHasSqlite() ? 'sqlite_wal' : 'json_locked',
+        'conflictsMerged' => $conflictsMerged,
+        'mergedRows'      => empty($mergedRowsOut) ? new stdClass() : $mergedRowsOut
     ], JSON_UNESCAPED_UNICODE);
     exit;
 }

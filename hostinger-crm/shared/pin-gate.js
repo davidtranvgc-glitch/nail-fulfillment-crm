@@ -5,10 +5,11 @@
 (function () {
   "use strict";
 
-  const EXPECTED_TOKEN = "947452e3a38ecd879054486b9e3f76fd18967e9d468df23ec2701006e6bd48b1";
+  const MASTER_FALLBACK_TOKEN = "947452e3a38ecd879054486b9e3f76fd18967e9d468df23ec2701006e6bd48b1";
   const PIN_SALT_PREFIX = "simplecrm_pin_v1:";
   const LS_AUTH_TOKEN = "simple_crm_pin_token_v1";
   const SS_AUTH_TOKEN = "simple_crm_pin_session_v1";
+  const LS_AUTH_USER = "simple_crm_auth_user_v1";
   const LS_BUILD_ID = "simple_crm_seen_build_id_v1";
 
   const nativeFetch = window.fetch ? window.fetch.bind(window) : null;
@@ -97,15 +98,46 @@
   function readStoredToken() {
     try {
       const t1 = localStorage.getItem(LS_AUTH_TOKEN);
-      if (t1 === EXPECTED_TOKEN) return t1;
+      if (t1 && /^[a-f0-9]{64}$/i.test(t1)) return t1;
       const t2 = sessionStorage.getItem(SS_AUTH_TOKEN);
-      if (t2 === EXPECTED_TOKEN) return t2;
+      if (t2 && /^[a-f0-9]{64}$/i.test(t2)) return t2;
     } catch (_) {}
     return "";
   }
 
+  function readStoredUser() {
+    try {
+      const raw = localStorage.getItem(LS_AUTH_USER);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.role && parsed.name) return parsed;
+      }
+    } catch (_) {}
+    return { id: "usr_admin_leon", name: "Leon", role: "admin", isAdmin: true };
+  }
+
+  function saveAuthUser(userObj) {
+    if (!userObj || !userObj.name) return;
+    currentUser = {
+      id: String(userObj.id || "usr_staff"),
+      name: String(userObj.name),
+      role: String(userObj.role || "sale"),
+      isAdmin: Boolean(userObj.isAdmin || userObj.role === "admin")
+    };
+    window.SimpleCRMAuthUser = currentUser;
+    try {
+      localStorage.setItem(LS_AUTH_USER, JSON.stringify(currentUser));
+      if (currentUser.name) localStorage.setItem("nailflow_rep_name", currentUser.name);
+    } catch (_) {}
+    try {
+      window.dispatchEvent(new CustomEvent("simplecrm:auth-changed", { detail: currentUser }));
+    } catch (_) {}
+  }
+
   let activeToken = readStoredToken();
-  let unlocked = activeToken === EXPECTED_TOKEN;
+  let currentUser = readStoredUser();
+  window.SimpleCRMAuthUser = currentUser;
+  let unlocked = Boolean(activeToken);
   let resolveUnlockQueue = null;
   let unlockPromise = unlocked
     ? Promise.resolve(activeToken)
@@ -222,7 +254,21 @@
       credentials: "same-origin",
       headers: { "Content-Type": "application/json", "X-CRM-Token": token },
       body: JSON.stringify({ token: token })
-    }).catch(function () {});
+    })
+      .then(function (r) {
+        if (r.status === 401) {
+          lockNow();
+          return null;
+        }
+        return r.ok ? r.json() : null;
+      })
+      .then(function (data) {
+        if (data && data.ok && data.user) {
+          saveAuthUser(data.user);
+          updateUtilityPillLabel();
+        }
+      })
+      .catch(function () {});
   }
 
   function renderLockOverlay() {
@@ -297,10 +343,44 @@
       errEl.textContent = "Đang xác thực mã PIN...";
 
       const candidateToken = await hashPinToken(val);
-      if (candidateToken !== EXPECTED_TOKEN) {
+      let verifiedUser = null;
+      let verifiedOk = false;
+
+      if (nativeFetch && window.location.protocol !== "file:") {
+        try {
+          const resp = await nativeFetch("api.php?action=verify_pin", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pin: val, token: candidateToken })
+          });
+          if (resp.ok) {
+            const data = await resp.json();
+            if (data && data.ok) {
+              verifiedOk = true;
+              verifiedUser = data.user || { id: "usr_admin_leon", name: "Leon", role: "admin", isAdmin: true };
+            }
+          } else if (resp.status === 401) {
+            verifiedOk = false;
+          } else if (candidateToken === MASTER_FALLBACK_TOKEN) {
+            verifiedOk = true;
+            verifiedUser = { id: "usr_admin_leon", name: "Leon", role: "admin", isAdmin: true };
+          }
+        } catch (_) {
+          if (candidateToken === MASTER_FALLBACK_TOKEN) {
+            verifiedOk = true;
+            verifiedUser = { id: "usr_admin_leon", name: "Leon", role: "admin", isAdmin: true };
+          }
+        }
+      } else if (candidateToken === MASTER_FALLBACK_TOKEN) {
+        verifiedOk = true;
+        verifiedUser = { id: "usr_admin_leon", name: "Leon", role: "admin", isAdmin: true };
+      }
+
+      if (!verifiedOk) {
         verifying = false;
         errEl.style.color = "#e11d48";
-        errEl.textContent = "❌ Mã PIN không chính xác. Vui lòng thử lại!";
+        errEl.textContent = "❌ Mã PIN nhân viên không đúng hoặc tài khoản đã bị khóa!";
         input.value = "";
         input.focus();
         return;
@@ -308,6 +388,7 @@
 
       activeToken = candidateToken;
       unlocked = true;
+      if (verifiedUser) saveAuthUser(verifiedUser);
       try {
         sessionStorage.setItem(SS_AUTH_TOKEN, candidateToken);
         if (!rememberEl || rememberEl.checked) {
@@ -316,8 +397,6 @@
           localStorage.removeItem(LS_AUTH_TOKEN);
         }
       } catch (_) {}
-
-      syncServerCookieSilently(candidateToken);
 
       if (overlay.parentNode) {
         overlay.parentNode.removeChild(overlay);
@@ -329,6 +408,7 @@
         fn(candidateToken);
       }
       mountFloatingUtilityPill();
+      updateUtilityPillLabel();
     }
 
     input.addEventListener("input", function () {
@@ -421,6 +501,14 @@
     return { ok: false };
   }
 
+  function updateUtilityPillLabel() {
+    const uEl = document.getElementById("simplecrm-pill-user-tag");
+    if (uEl && currentUser) {
+      const badge = currentUser.isAdmin ? "🛡️" : currentUser.role === "ops" ? "🚀" : "👤";
+      uEl.textContent = badge + " " + currentUser.name + " (" + String(currentUser.role || "sale").toUpperCase() + ")";
+    }
+  }
+
   function mountFloatingUtilityPill() {
     if (document.getElementById("simplecrm-security-pill")) return;
     if (!document.body) {
@@ -430,12 +518,15 @@
     const pill = document.createElement("div");
     pill.id = "simplecrm-security-pill";
     pill.style.cssText =
-      "position:fixed;left:12px;bottom:12px;z-index:9990;display:flex;align-items:center;gap:4px;background:rgba(255,255,255,0.92);backdrop-filter:blur(8px);border:1px solid #cbd5e1;border-radius:999px;padding:4px 8px;box-shadow:0 4px 14px rgba(15,23,42,0.08);font-family:'Nunito','Be Vietnam Pro',sans-serif;font-size:12px;font-weight:800;color:#334155;";
+      "position:fixed;left:12px;bottom:12px;z-index:9990;display:flex;align-items:center;gap:5px;background:rgba(255,255,255,0.95);backdrop-filter:blur(8px);border:1px solid #cbd5e1;border-radius:9px;padding:4px 9px;box-shadow:0 4px 14px rgba(15,23,42,0.08);font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Inter',sans-serif;font-size:12px;font-weight:700;color:#334155;";
     pill.innerHTML =
-      '<button type="button" id="simplecrm-btn-ota-pull" title="Đồng bộ tính năng mới nhất từ hệ thống về Hostinger" style="border:none;background:transparent;color:#0284c7;font-weight:800;font-size:12px;cursor:pointer;padding:2px 6px;border-radius:999px;">⚡ Cập nhật hệ thống</button>' +
+      '<span id="simplecrm-pill-user-tag" style="color:#0B2A24;font-weight:800;padding-right:3px;"></span>' +
       '<span style="color:#cbd5e1;">|</span>' +
-      '<button type="button" id="simplecrm-btn-lock-pin" title="Khóa màn hình bằng mã PIN" style="border:none;background:transparent;color:#475569;font-weight:800;font-size:12px;cursor:pointer;padding:2px 6px;border-radius:999px;">🔒 Khóa PIN</button>';
+      '<button type="button" id="simplecrm-btn-ota-pull" title="Đồng bộ tính năng mới nhất từ hệ thống về Hostinger" style="border:none;background:transparent;color:#0F766E;font-weight:700;font-size:12px;cursor:pointer;padding:2px 6px;border-radius:6px;">⚡ Cập nhật</button>' +
+      '<span style="color:#cbd5e1;">|</span>' +
+      '<button type="button" id="simplecrm-btn-lock-pin" title="Đổi nhân viên / Khóa màn hình bằng mã PIN" style="border:none;background:transparent;color:#475569;font-weight:700;font-size:12px;cursor:pointer;padding:2px 6px;border-radius:6px;">🔒 Đổi PIN</button>';
     document.body.appendChild(pill);
+    updateUtilityPillLabel();
 
     const lockBtn = document.getElementById("simplecrm-btn-lock-pin");
     if (lockBtn) lockBtn.onclick = lockNow;
@@ -459,6 +550,9 @@
     },
     getToken: function () {
       return activeToken;
+    },
+    getCurrentUser: function () {
+      return currentUser;
     },
     lockNow: lockNow,
     checkOtaUpdate: checkOtaUpdateManual

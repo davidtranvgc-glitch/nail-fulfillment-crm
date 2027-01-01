@@ -349,6 +349,8 @@
 
     return {
       id: raw.id || "client_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+      reportToken: String(raw.reportToken || "").trim() || generateClientReportToken(),
+      row_version: Math.max(1, Number(raw.row_version) || 1),
       isSampleData: Boolean(raw.isSampleData),
       external_lead_id: String(raw.external_lead_id || "").trim(),
       salonName: String(raw.salonName || "Tiệm Nail Mới").trim(),
@@ -3005,6 +3007,105 @@
     triggerDownload(blob, "SimpleCRM_BaoCao_GiaHan_Retention_" + new Date().toISOString().slice(0, 10) + ".csv");
   }
 
+  function generateClientReportToken() {
+    try {
+      if (window.crypto && window.crypto.getRandomValues) {
+        const bytes = new Uint8Array(12);
+        window.crypto.getRandomValues(bytes);
+        return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+      }
+    } catch (_) {}
+    return (
+      "rpt" +
+      Date.now().toString(36) +
+      Math.random().toString(36).slice(2, 10) +
+      Math.random().toString(36).slice(2, 8)
+    ).slice(0, 24);
+  }
+
+  function buildClientReportUrl(client, lang = "vi") {
+    if (!client) return "";
+    const tok = String(client.reportToken || "").trim() || generateClientReportToken();
+    const cleanLang = lang === "en" ? "en" : "vi";
+    const path = window.location.pathname || "";
+    const origin = window.location.protocol.startsWith("http") ? window.location.origin : "";
+    if (origin && (path.includes("/ops/") || path.endsWith("/ops"))) {
+      const baseCrm = path.replace(/\/ops(?:\/.*)?$/, "");
+      return origin + baseCrm + "/report.php?k=" + encodeURIComponent(tok) + "&lang=" + cleanLang;
+    }
+    if (activeServerBase && /^https?:\/\//i.test(activeServerBase)) {
+      const cleanBase = activeServerBase.replace(/\/(ops|sale)\/?$/i, "").replace(/\/+$/, "");
+      return cleanBase + "/report.php?k=" + encodeURIComponent(tok) + "&lang=" + cleanLang;
+    }
+    return "../report.php?k=" + encodeURIComponent(tok) + "&lang=" + cleanLang;
+  }
+
+  async function ensureClientReportToken(clientId, forceRegenerate = false) {
+    const existing = memoryClients.find((c) => c.id === clientId);
+    if (!existing) return "";
+    if (!forceRegenerate && existing.reportToken && existing.reportToken.length >= 12) {
+      return existing.reportToken;
+    }
+    const nextToken = generateClientReportToken();
+    await updateClient(
+      clientId,
+      { reportToken: nextToken },
+      {
+        author: "AM System",
+        text: forceRegenerate
+          ? "🔄 Đã tạo mới mã bảo mật Link Báo Cáo Trực Tiếp cho chủ tiệm (link cũ đã vô hiệu hóa)."
+          : "🔗 Đã kích hoạt Link Báo Cáo Tiến Độ Trực Tiếp cho chủ tiệm."
+      }
+    );
+    return nextToken;
+  }
+
+  function openClientReportPreview(client, lang = "vi") {
+    if (!client) return;
+    const isHostingerPhp =
+      window.location.protocol.startsWith("http") &&
+      window.location.hostname !== "127.0.0.1" &&
+      window.location.hostname !== "localhost" &&
+      (window.location.pathname.includes("/ops/") || activeApiType === "php");
+    if (isHostingerPhp) {
+      window.open(buildClientReportUrl(client, lang), "_blank", "noopener");
+      return;
+    }
+    // Chế độ xem trước trực tiếp (Offline / Localhost) hiển thị đúng giao diện report.php chuẩn thương hiệu
+    const isEn = lang === "en";
+    const escHtml = (s) =>
+      String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    const m = client.metrics || {};
+    const baseR = Number(m.baselineRating || 0).toFixed(1);
+    const curR = Number(m.currentRating || m.baselineRating || 0).toFixed(1);
+    const deltaR = (Number(curR) - Number(baseR)).toFixed(1);
+    const baseRev = Number(m.baselineReviews || 0);
+    const curRev = Number(m.currentReviews || baseRev);
+    const deltaRev = curRev - baseRev;
+    const delivs = (client.deliverables || [])
+      .map((d) => {
+        const c = Number(d.completed || 0);
+        const t = Math.max(1, Number(d.target || 1));
+        const pct = Math.min(100, Math.round((c / t) * 100));
+        return `<div style="margin-bottom:10px;"><div style="display:flex;justify-content:space-between;font-size:13.5px;font-weight:700;margin-bottom:4px;"><span>${escHtml(d.label)}</span><span style="color:#0F766E;">${c} / ${t} ${escHtml(d.unit || "")} (${pct}%)</span></div><div style="height:8px;border-radius:99px;background:#E2E8F0;overflow:hidden;"><div style="height:100%;width:${pct}%;background:linear-gradient(90deg,#0F766E,#14B8A6);"></div></div></div>`;
+      })
+      .join("");
+    const tasksHtml = (client.tasks || [])
+      .map((tk) => `<div style="display:flex;justify-content:space-between;padding:9px 12px;border-radius:8px;border:1px solid ${tk.done ? "#CCFBF1" : "#E2E8F0"};background:${tk.done ? "#F0FDFA" : "#FAFCFC"};font-size:13px;margin-bottom:6px;"><span>${tk.done ? "✅" : "⏳"} ${escHtml(tk.title)}</span><strong style="color:${tk.done ? "#0F766E" : "#64748B"};">${tk.done ? (isEn ? "Completed" : "Hoàn thành") : (isEn ? "In Progress" : "Đang triển khai")}</strong></div>`)
+      .join("");
+    const html = `<!DOCTYPE html><html lang="${isEn ? "en" : "vi"}"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escHtml(client.salonName)} — Live Report Preview</title><style>body{margin:0;background:#F6F8F8;color:#0F172A;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Inter',sans-serif;padding:20px 14px 40px;}.w{max-width:820px;margin:0 auto;display:flex;flex-direction:column;gap:14px;}.c{background:#fff;border:1px solid #E2E8F0;border-radius:14px;padding:18px 20px;}.hero{background:#0B2A24;color:#fff;border-radius:14px;padding:18px 20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;}.kgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;}.kbox{background:#FAFDFC;border:1px solid #E2E8F0;border-top:2.5px solid #0F766E;border-radius:10px;padding:13px 15px;}</style></head><body><div class="w"><div class="c" style="border-top:3px solid #0B2A24;"><div style="font-size:11px;font-weight:800;letter-spacing:.06em;color:#0F766E;">SIMPLE MARKETING US • ${isEn ? "LIVE PERFORMANCE REPORT" : "BÁO CÁO HIỆU QUẢ TRỰC TIẾP"}</div><h1 style="margin:4px 0 0;font-size:21px;color:#0B2A24;">${escHtml(client.salonName)}</h1></div><div class="hero"><div><div style="font-size:11px;color:#99F6E4;font-weight:700;">${isEn ? "CLIENT" : "CHỦ TIỆM"}</div><div style="font-weight:700;margin-top:3px;">${escHtml(client.ownerName)} • ${escHtml(client.stateCode || "")}</div></div><div><div style="font-size:11px;color:#99F6E4;font-weight:700;">${isEn ? "ACTIVE PLAN" : "GÓI DỊCH VỤ"}</div><div style="font-weight:700;margin-top:3px;">${escHtml(client.packageName)} (${escHtml(client.billingCycle)})</div></div><div><div style="font-size:11px;color:#99F6E4;font-weight:700;">${isEn ? "PERIOD" : "THỜI HẠN"}</div><div style="font-weight:700;margin-top:3px;">${escHtml((client.startDate || "").slice(0, 10))} → ${escHtml((client.expiresAt || "").slice(0, 10))}</div></div></div><div class="c"><h2 style="margin:0 0 12px;font-size:15px;color:#0B2A24;">📈 ${isEn ? "Before → After Growth" : "Tăng Trưởng Trước → Sau"}</h2><div class="kgrid"><div class="kbox"><div style="font-size:12px;color:#64748B;">Google Maps Rating</div><div style="font-size:24px;font-weight:800;color:#0B2A24;margin:4px 0;">${curR} ★ ${Number(deltaR) > 0 ? `<span style="font-size:12px;background:#CCFBF1;color:#0F766E;padding:2px 7px;border-radius:6px;">+${deltaR} ★</span>` : ""}</div><div style="font-size:12px;color:#64748B;">${isEn ? "Initial" : "Ban đầu"}: ${baseR} ★</div></div><div class="kbox"><div style="font-size:12px;color:#64748B;">Google Reviews</div><div style="font-size:24px;font-weight:800;color:#0B2A24;margin:4px 0;">${curRev} ${deltaRev > 0 ? `<span style="font-size:12px;background:#CCFBF1;color:#0F766E;padding:2px 7px;border-radius:6px;">+${deltaRev}</span>` : ""}</div><div style="font-size:12px;color:#64748B;">${isEn ? "Initial" : "Ban đầu"}: ${baseRev}</div></div><div class="kbox"><div style="font-size:12px;color:#64748B;">Website &amp; SEO</div><div style="font-size:15px;font-weight:700;color:#0B2A24;margin:6px 0;">${escHtml(m.currentWebSeo || m.baselineWebSeo || "—")}</div></div></div></div><div class="c"><h2 style="margin:0 0 12px;font-size:15px;color:#0B2A24;">🎯 ${isEn ? "Deliverables Progress" : "Tiến Độ Sản Lượng Cam Kết"}</h2>${delivs || "—"}</div><div class="c"><h2 style="margin:0 0 12px;font-size:15px;color:#0B2A24;">✅ ${isEn ? "Milestones" : "Hạng Mục Triển Khai"}</h2>${tasksHtml || "—"}</div></div></body></html>`;
+    const win = window.open("", "_blank", "width=920,height=820");
+    if (win) {
+      win.document.open();
+      win.document.write(html);
+      win.document.close();
+    }
+  }
+
   window.FulfillmentDataService = {
     init,
     subscribe,
@@ -3046,6 +3147,9 @@
     saveBridgeConfig,
     getColdCallAppUrl,
     getShareableOnlineUrl,
+    buildClientReportUrl,
+    ensureClientReportToken,
+    openClientReportPreview,
     runAutoSaveNow,
     getAutoSaveState,
     registerDraftAutoSave,
