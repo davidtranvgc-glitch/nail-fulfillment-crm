@@ -386,9 +386,33 @@ if ($action === 'accept_proposal' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!isset($fDbRaw['clients']) || !is_array($fDbRaw['clients'])) $fDbRaw['clients'] = [];
     $nextFRev = (int)($fDbRaw['revision'] ?? 1) + 1;
     $newCid = 'client_prop_' . time() . '_' . substr($tok, 0, 5);
+    $autoOnbTok = bin2hex(random_bytes(12));
+    $autoOnbUrl = $publicUrl . 'onboarding.php?k=' . rawurlencode($autoOnbTok) . '&lang=en';
+    simplecrmSaveOnboarding($dataDir, [
+        'token'          => $autoOnbTok,
+        'leadId'         => $updatedLeadId,
+        'opsClientId'    => $newCid,
+        'salonName'      => $salonName,
+        'ownerName'      => $signer,
+        'phone'          => (string)($prop['phone'] ?? ''),
+        'email'          => (string)($prop['email'] ?? ''),
+        'stateCode'      => (string)($prop['stateCode'] ?? 'CA'),
+        'packageName'    => $pkgName,
+        'includesPos'    => (bool)preg_match('/pos|combo|6\s*tháng|12\s*tháng|6\s*month|12\s*month/i', $pkgName),
+        'salesRep'       => (string)($prop['salesRep'] ?? 'Leon'),
+        'defaultLang'    => 'en',
+        'googleSitesUrl' => 'https://sites.google.com/view/simplemarketing-cngngknailsalo/full-page-embed',
+        'status'         => 'pending',
+        'createdAt'      => $nowIso
+    ]);
+    $prop['onboardingToken'] = $autoOnbTok;
+    $prop['onboardingUrl']   = $autoOnbUrl;
+    simplecrmSaveProposal($dataDir, $prop);
+
     $fDbRaw['clients'][$newCid] = [
         'id'                 => $newCid,
         'reportToken'        => bin2hex(random_bytes(12)),
+        'onboardingToken'    => $autoOnbTok,
         'row_version'        => 1,
         '_serverRev'         => $nextFRev,
         'external_lead_id'   => $updatedLeadId,
@@ -406,6 +430,9 @@ if ($action === 'accept_proposal' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         'paymentStatus'      => $payStatusText,
         'stage'              => 'onboarding',
         'salesRep'           => (string)($prop['salesRep'] ?? 'Leon'),
+        'vault'              => [
+            'onboardingFormUrl' => $autoOnbUrl
+        ],
         'salesHandoverNotes' => "✍️ Khách tự ký duyệt qua Link Báo Giá ({$signer}) lúc {$nowIso}. " . (string)($prop['customNote'] ?? ''),
         'createdAt'          => $nowIso,
         'startDate'          => $nowIso,
@@ -443,6 +470,264 @@ if ($action === 'accept_proposal' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     ]);
 
     echo json_encode(['ok' => true, 'acceptedAt' => $nowIso, 'clientId' => $newCid], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+// ==================== PUBLIC 1-TAP SALON ONBOARDING SUBMISSION (/crm/onboarding.php -> TỰ ĐỔ VỀ CRM OPS + SALE) ====================
+if ($action === 'submit_onboarding' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $in = json_decode((string)file_get_contents('php://input'), true);
+    if (!is_array($in) || empty($in['token'])) {
+        http_response_code(400);
+        echo json_encode(['ok' => false, 'error' => 'Missing onboarding token.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $tok = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$in['token']);
+    $onb = simplecrmFindOnboardingByToken($dataDir, $tok);
+    if (!$onb) {
+        http_response_code(404);
+        echo json_encode(['ok' => false, 'error' => 'Onboarding form link not found.'], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    $nowIso = gmdate('c');
+    $salonName   = trim((string)($in['salonName'] ?? ($onb['salonName'] ?? 'Nail Salon')));
+    $ownerName   = trim((string)($in['ownerName'] ?? ($onb['ownerName'] ?? '')));
+    $mobilePhone = trim((string)($in['mobilePhone'] ?? ($onb['phone'] ?? '')));
+    $salonPhone  = trim((string)($in['salonPhone'] ?? ''));
+    $email       = trim((string)($in['email'] ?? ($onb['email'] ?? '')));
+    $address     = trim((string)($in['address'] ?? ''));
+    $stateCode   = strtoupper(substr(preg_replace('/[^A-Za-z]/', '', (string)($in['stateCode'] ?? ($onb['stateCode'] ?? ''))), 0, 2));
+    $prefLang    = trim((string)($in['preferredLanguage'] ?? 'English'));
+    $hours       = trim((string)($in['businessHours'] ?? ''));
+    $mapsUrl     = trim((string)($in['googleMapsUrl'] ?? ''));
+    $webUrl      = trim((string)($in['websiteUrl'] ?? ''));
+    $socialLinks = trim((string)($in['socialLinks'] ?? ''));
+    $brandColors = trim((string)($in['brandColors'] ?? ''));
+    $coreSvcs    = trim((string)($in['coreServices'] ?? ''));
+    $keyPromos   = trim((string)($in['keyPromotions'] ?? ''));
+    $notes       = trim((string)($in['specialNotes'] ?? ''));
+    $needsPos    = !empty($in['needsPosShipping']);
+    $shipAddr    = trim((string)($in['posShippingAddress'] ?? ''));
+    $shipRcv     = trim((string)($in['posReceiverName'] ?? ''));
+    $shipPhone   = trim((string)($in['posReceiverPhone'] ?? ''));
+    $stations    = trim((string)($in['stationCount'] ?? ''));
+
+    // Lưu ảnh Menu / Logo / Tiệm đã nén từ khách hàng vào data/onboarding-uploads/<token>/
+    $savedUploads = is_array($onb['uploadedFiles'] ?? null) ? $onb['uploadedFiles'] : [];
+    if (!empty($in['uploads']) && is_array($in['uploads'])) {
+        $upDir = $dataDir . DIRECTORY_SEPARATOR . 'onboarding-uploads' . DIRECTORY_SEPARATOR . $tok;
+        if (!is_dir($upDir)) @mkdir($upDir, 0755, true);
+        $cnt = 0;
+        foreach ($in['uploads'] as $u) {
+            if ($cnt >= 6 || !is_array($u) || empty($u['dataUrl'])) continue;
+            $rawDataUrl = (string)$u['dataUrl'];
+            if (strlen($rawDataUrl) > 1800000) continue;
+            if (!preg_match('/^data:image\/(jpeg|jpg|png|webp);base64,(.+)$/i', $rawDataUrl, $m)) continue;
+            $ext = strtolower($m[1]) === 'jpeg' ? 'jpg' : strtolower($m[1]);
+            $bin = base64_decode($m[2], true);
+            if ($bin === false || strlen($bin) < 64 || strlen($bin) > 1300000) continue;
+            $safeOrig = preg_replace('/[^a-zA-Z0-9._-]/', '_', (string)($u['name'] ?? 'photo.' . $ext));
+            $fname = sprintf('%02d_%d_%s', count($savedUploads) + 1, time(), substr($safeOrig, -36));
+            if (!preg_match('/\.(jpg|jpeg|png|webp)$/i', $fname)) $fname .= '.' . $ext;
+            if (@file_put_contents($upDir . DIRECTORY_SEPARATOR . $fname, $bin) !== false) {
+                $savedUploads[] = [
+                    'file'       => $fname,
+                    'name'       => (string)($u['name'] ?? $fname),
+                    'url'        => $publicUrl . 'api.php?action=onboarding_file&token=' . rawurlencode($tok) . '&file=' . rawurlencode($fname),
+                    'uploadedAt' => $nowIso
+                ];
+                $cnt++;
+            }
+        }
+        if (count($savedUploads) > 12) $savedUploads = array_slice($savedUploads, -12);
+    }
+
+    $submittedData = [
+        'salonName'          => $salonName,
+        'ownerName'          => $ownerName,
+        'mobilePhone'        => $mobilePhone,
+        'salonPhone'         => $salonPhone,
+        'email'              => $email,
+        'address'            => $address,
+        'stateCode'          => $stateCode,
+        'preferredLanguage'  => $prefLang,
+        'businessHours'      => $hours,
+        'googleMapsUrl'      => $mapsUrl,
+        'websiteUrl'         => $webUrl,
+        'socialLinks'        => $socialLinks,
+        'brandColors'        => $brandColors,
+        'coreServices'       => $coreSvcs,
+        'keyPromotions'      => $keyPromos,
+        'specialNotes'       => $notes,
+        'needsPosShipping'   => $needsPos,
+        'posShippingAddress' => $shipAddr,
+        'posReceiverName'    => $shipRcv,
+        'posReceiverPhone'   => $shipPhone,
+        'stationCount'       => $stations
+    ];
+
+    $onb['status']        = 'submitted';
+    $onb['submittedAt']   = $nowIso;
+    $onb['submittedIp']   = simplecrmClientIp();
+    $onb['salonName']     = $salonName;
+    $onb['ownerName']     = $ownerName;
+    $onb['phone']         = $mobilePhone;
+    $onb['email']         = $email;
+    $onb['submittedData'] = $submittedData;
+    $onb['uploadedFiles'] = $savedUploads;
+    simplecrmSaveOnboarding($dataDir, $onb);
+
+    $normPhone = preg_replace('/\D+/', '', $mobilePhone);
+    if (strlen($normPhone) === 11 && substr($normPhone, 0, 1) === '1') $normPhone = substr($normPhone, 1);
+    $onbPublicLink = $publicUrl . 'onboarding.php?k=' . rawurlencode($tok) . '&lang=en';
+    $leadId = trim((string)($onb['leadId'] ?? ''));
+    $opsClientId = trim((string)($onb['opsClientId'] ?? ''));
+
+    // 1. Tự động đồng bộ dữ liệu thẳng vào CRM Vận Hành (/crm/ops)
+    $fDbRaw = json_decode((string)@file_get_contents($fulfillDbFile), true);
+    if (!is_array($fDbRaw)) $fDbRaw = ['revision' => 1, 'updatedAt' => $nowIso, 'clients' => [], 'deletedIds' => []];
+    if (!isset($fDbRaw['clients']) || !is_array($fDbRaw['clients'])) $fDbRaw['clients'] = [];
+    $matchedOpsKey = '';
+    if ($opsClientId !== '' && isset($fDbRaw['clients'][$opsClientId])) {
+        $matchedOpsKey = $opsClientId;
+    } else {
+        foreach ($fDbRaw['clients'] as $cid => $cv) {
+            if (!is_array($cv)) continue;
+            if (($leadId !== '' && (string)($cv['external_lead_id'] ?? '') === $leadId)
+                || ((string)($cv['onboardingToken'] ?? '') === $tok)
+                || ($normPhone !== '' && strlen($normPhone) === 10 && preg_replace('/\D+/', '', (string)($cv['normalizedPhone'] ?? ($cv['phone'] ?? ''))) === $normPhone)) {
+                $matchedOpsKey = (string)$cid;
+                break;
+            }
+        }
+    }
+
+    if ($matchedOpsKey !== '' && isset($fDbRaw['clients'][$matchedOpsKey])) {
+        $cl = $fDbRaw['clients'][$matchedOpsKey];
+        $nextFRev = (int)($fDbRaw['revision'] ?? 1) + 1;
+        if ($salonName !== '') $cl['salonName'] = $salonName;
+        if ($ownerName !== '') $cl['ownerName'] = $ownerName;
+        if ($mobilePhone !== '') { $cl['mobilePhone'] = $mobilePhone; if (empty($cl['phone'])) $cl['phone'] = $mobilePhone; }
+        if ($salonPhone !== '') $cl['salonPhone'] = $salonPhone;
+        if ($email !== '') $cl['email'] = $email;
+        if ($address !== '') $cl['address'] = $address;
+        if ($stateCode !== '') $cl['stateCode'] = $stateCode;
+        if ($prefLang !== '') $cl['preferredLanguage'] = $prefLang;
+        $cl['onboardingToken'] = $tok;
+        $cl['onboardingSubmittedAt'] = $nowIso;
+        $cl['onboardingSubmission'] = $submittedData;
+        if (!isset($cl['vault']) || !is_array($cl['vault'])) $cl['vault'] = [];
+        $cl['vault']['onboardingFormUrl'] = $onbPublicLink;
+        if ($mapsUrl !== '') $cl['vault']['googleMapsUrl'] = $mapsUrl;
+        if ($webUrl !== '') $cl['vault']['websiteUrl'] = $webUrl;
+        if (!empty($savedUploads)) $cl['vault']['onboardingUploads'] = $savedUploads;
+        if (!isset($cl['marketingBrief']) || !is_array($cl['marketingBrief'])) $cl['marketingBrief'] = [];
+        if ($coreSvcs !== '') $cl['marketingBrief']['coreServices'] = $coreSvcs;
+        if ($keyPromos !== '') $cl['marketingBrief']['keyPromotions'] = $keyPromos;
+        if ($brandColors !== '') $cl['marketingBrief']['brandColors'] = $brandColors;
+        if (!isset($cl['onboardingDocs']) || !is_array($cl['onboardingDocs'])) $cl['onboardingDocs'] = [];
+        $cl['onboardingDocs']['legalOrForm'] = true;
+        if (!empty($savedUploads)) $cl['onboardingDocs']['photosAndMenu'] = true;
+        if (!isset($cl['logs']) || !is_array($cl['logs'])) $cl['logs'] = [];
+        $summaryParts = array_filter([
+            $address !== '' ? "Đ/c: {$address}" : '',
+            $hours !== '' ? "Giờ: {$hours}" : '',
+            !empty($savedUploads) ? (count($savedUploads) . " ảnh tải lên") : '',
+            $needsPos && $shipAddr !== '' ? "Giao POS: {$shipAddr}" : ''
+        ]);
+        array_unshift($cl['logs'], [
+            'id'     => 'log_onb_' . time(),
+            'at'     => $nowIso,
+            'author' => 'Khách hàng (Online Form)',
+            'text'   => "📋✅ Chủ tiệm {$ownerName} vừa điền xong Form Setup Online!" . (!empty($summaryParts) ? ' (' . implode(' | ', $summaryParts) . ')' : '')
+        ]);
+        $cl['lastUpdatedAt'] = $nowIso;
+        $cl['row_version']   = max(1, (int)($cl['row_version'] ?? 1)) + 1;
+        $cl['_serverRev']    = $nextFRev;
+        $fDbRaw['clients'][$matchedOpsKey] = $cl;
+        $fDbRaw['revision'] = $nextFRev;
+        $fDbRaw['updatedAt'] = $nowIso;
+        @file_put_contents($fulfillDbFile, json_encode($fDbRaw, JSON_UNESCAPED_UNICODE));
+        simplecrmMirrorFulfillToSqlite($dataDir, $fDbRaw, [$matchedOpsKey], [], false);
+    }
+
+    // 2. Cập nhật thông tin tương ứng bên Sale CRM (nếu khớp leadId hoặc SĐT)
+    $sDbRaw = json_decode((string)@file_get_contents($dbFile), true);
+    if (is_array($sDbRaw) && !empty($sDbRaw['leads']) && is_array($sDbRaw['leads'])) {
+        $sKey = '';
+        if ($leadId !== '' && isset($sDbRaw['leads'][$leadId])) {
+            $sKey = $leadId;
+        } elseif ($normPhone !== '' && strlen($normPhone) === 10) {
+            foreach ($sDbRaw['leads'] as $lid => $lv) {
+                if (is_array($lv) && preg_replace('/\D+/', '', (string)($lv['phone'] ?? '')) === $normPhone) {
+                    $sKey = (string)$lid;
+                    break;
+                }
+            }
+        }
+        if ($sKey !== '' && isset($sDbRaw['leads'][$sKey])) {
+            $ld = $sDbRaw['leads'][$sKey];
+            $nextSRev = (int)($sDbRaw['revision'] ?? 1) + 1;
+            if ($salonName !== '') $ld['salonName'] = $salonName;
+            if ($ownerName !== '') $ld['ownerName'] = $ownerName;
+            if ($email !== '') $ld['email'] = $email;
+            if ($address !== '') $ld['address'] = $address;
+            $ld['lastOnboardingToken'] = $tok;
+            $ld['lastOnboardingUrl']   = $onbPublicLink;
+            $ld['onboardingSubmittedAt'] = $nowIso;
+            $ld['updatedAt'] = $nowIso;
+            $ld['updatedBy'] = 'Client Onboarding Form';
+            $ld['row_version'] = max(1, (int)($ld['row_version'] ?? 1)) + 1;
+            $ld['_serverRev'] = $nextSRev;
+            if (!isset($ld['callLogs']) || !is_array($ld['callLogs'])) $ld['callLogs'] = [];
+            array_unshift($ld['callLogs'], [
+                'id'           => 'log_onb_sub_' . time(),
+                'at'           => $nowIso,
+                'by'           => 'Onboarding Portal',
+                'note'         => "📋✅ [Chủ tiệm đã nộp Form Setup Online] {$salonName} ({$ownerName})" . (!empty($savedUploads) ? " • " . count($savedUploads) . " ảnh đính kèm" : ''),
+                'stageTo'      => (string)($ld['status'] ?? 'won'),
+                'isSystemOnly' => true
+            ]);
+            $sDbRaw['leads'][$sKey] = $ld;
+            $sDbRaw['revision'] = $nextSRev;
+            $sDbRaw['updatedAt'] = $nowIso;
+            @file_put_contents($dbFile, json_encode($sDbRaw, JSON_UNESCAPED_UNICODE));
+            simplecrmMirrorSalesToSqlite($dataDir, $sDbRaw, [$sKey], [], false);
+        }
+    }
+
+    // 3. Push Notification trong CRM + Audit Trail + Outgoing Webhook
+    $trSt = readEmailTrackStatePhp($emailTrackFile);
+    $trSt['revision'] = (int)($trSt['revision'] ?? 1) + 1;
+    $trSt['events'][] = [
+        'rev'       => $trSt['revision'],
+        'type'      => 'onboarding_submitted',
+        'tid'       => 'onb_' . $tok,
+        'leadId'    => $leadId,
+        'salonName' => $salonName,
+        'to'        => $email ?: $ownerName,
+        'subject'   => "📋✅ {$salonName} vừa ĐIỀN XONG Form Setup Online!",
+        'snippet'   => "Người gửi: {$ownerName} • " . (count($savedUploads) > 0 ? count($savedUploads) . " ảnh tải lên • " : '') . "Đã tự đồng bộ vào Client Vault CRM Nội Bộ!",
+        'at'        => $nowIso
+    ];
+    writeEmailTrackStatePhp($emailTrackFile, $trSt);
+
+    simplecrmAppendAudit($dataDir, $ownerName ?: $salonName, 'customer', 'onboarding_submitted', $matchedOpsKey ?: ($leadId ?: $tok), "Khách nộp Form Setup Online cho {$salonName}");
+    simplecrmFireOutgoingWebhooks($dataDir, 'onboarding_submitted', [
+        'title'       => "📋✅ KHÁCH VỪA NỘP FORM SETUP ONLINE — {$salonName}!",
+        'message'     => "Chủ tiệm: {$ownerName} | SĐT: {$mobilePhone} | Ảnh đính kèm: " . count($savedUploads) . " | Đã tự động cập nhật vào Client Vault CRM Vận Hành!",
+        'leadId'      => $leadId,
+        'opsClientId' => $matchedOpsKey,
+        'salonName'   => $salonName,
+        'formUrl'     => $onbPublicLink
+    ]);
+
+    echo json_encode([
+        'ok'          => true,
+        'submittedAt' => $nowIso,
+        'uploads'     => count($savedUploads),
+        'syncedOps'   => ($matchedOpsKey !== '')
+    ], JSON_UNESCAPED_UNICODE);
     exit;
 }
 
@@ -648,6 +933,56 @@ if ($action === 'salon_proposals') {
         'ok'       => true,
         'proposal' => $tok !== '' ? simplecrmFindProposalByToken($dataDir, $tok) : null
     ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'salon_onboarding') {
+    $defaultGsites = 'https://sites.google.com/view/simplemarketing-cngngknailsalo/full-page-embed';
+    if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+        $in = json_decode((string)file_get_contents('php://input'), true) ?: [];
+        $in['salesRep'] = !empty($in['salesRep']) ? (string)$in['salesRep'] : $currentActor;
+        if (empty($in['googleSitesUrl'])) $in['googleSitesUrl'] = $defaultGsites;
+        $saved = simplecrmSaveOnboarding($dataDir, $in);
+        $langQ = (($saved['defaultLang'] ?? 'en') === 'vi') ? 'vi' : 'en';
+        $uEn = $publicUrl . 'onboarding.php?k=' . rawurlencode($saved['token']) . '&lang=en';
+        $uVi = $publicUrl . 'onboarding.php?k=' . rawurlencode($saved['token']) . '&lang=vi';
+        $uPrimary = ($langQ === 'vi') ? $uVi : $uEn;
+        simplecrmAppendAudit($dataDir, $currentActor, $currentRole, 'create_onboarding_link', $saved['token'], 'Tạo Link Form Setup 1-Chạm (onboarding.php) cho ' . (string)($saved['salonName'] ?? 'Tiệm Nail'));
+        echo json_encode([
+            'ok'               => true,
+            'onboarding'       => $saved,
+            'onboardingUrl'    => $uPrimary,
+            'onboardingUrlEn'  => $uEn,
+            'onboardingUrlVi'  => $uVi,
+            'googleSitesUrl'   => (string)$saved['googleSitesUrl']
+        ], JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+    $tok = isset($_GET['token']) ? trim((string)$_GET['token']) : '';
+    echo json_encode([
+        'ok'         => true,
+        'onboarding' => $tok !== '' ? simplecrmFindOnboardingByToken($dataDir, $tok) : null
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($action === 'onboarding_file') {
+    $tok = isset($_GET['token']) ? preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$_GET['token']) : '';
+    $fn  = isset($_GET['file']) ? basename((string)$_GET['file']) : '';
+    if (strlen($tok) < 10 || $fn === '' || !preg_match('/^[a-zA-Z0-9._-]+\.(jpg|jpeg|png|webp)$/i', $fn)) {
+        http_response_code(400);
+        exit;
+    }
+    $fullPath = $dataDir . DIRECTORY_SEPARATOR . 'onboarding-uploads' . DIRECTORY_SEPARATOR . $tok . DIRECTORY_SEPARATOR . $fn;
+    if (!is_file($fullPath)) {
+        http_response_code(404);
+        exit;
+    }
+    $ext = strtolower(pathinfo($fn, PATHINFO_EXTENSION));
+    $mime = ($ext === 'png') ? 'image/png' : (($ext === 'webp') ? 'image/webp' : 'image/jpeg');
+    header('Content-Type: ' . $mime);
+    header('Cache-Control: private, max-age=86400');
+    readfile($fullPath);
     exit;
 }
 

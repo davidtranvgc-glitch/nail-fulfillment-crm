@@ -393,6 +393,9 @@
       dateAdjustmentLogs: Array.isArray(raw.dateAdjustmentLogs) ? raw.dateAdjustmentLogs : [],
 
       // Tab 1: Onboarding & Client Vault
+      onboardingToken: String(raw.onboardingToken || "").trim(),
+      onboardingSubmittedAt: raw.onboardingSubmittedAt || null,
+      onboardingSubmission: raw.onboardingSubmission && typeof raw.onboardingSubmission === "object" ? raw.onboardingSubmission : null,
       onboardingDocs: {
         photosAndMenu: Boolean(raw.onboardingDocs && raw.onboardingDocs.photosAndMenu),
         gbpAccess: Boolean(raw.onboardingDocs && raw.onboardingDocs.gbpAccess),
@@ -402,6 +405,7 @@
         googleMapsUrl: String((raw.vault && raw.vault.googleMapsUrl) || raw.googleMapsUrl || "").trim(),
         driveFolderUrl: String((raw.vault && raw.vault.driveFolderUrl) || "").trim(),
         onboardingFormUrl: String((raw.vault && raw.vault.onboardingFormUrl) || "").trim(),
+        onboardingUploads: Array.isArray(raw.vault && raw.vault.onboardingUploads) ? raw.vault.onboardingUploads : [],
         invoicePdfUrl: String((raw.vault && raw.vault.invoicePdfUrl) || "").trim(),
         websiteUrl: String((raw.vault && raw.vault.websiteUrl) || "").trim(),
         trackingNumber: String((raw.vault && raw.vault.trackingNumber) || "").trim(),
@@ -3150,6 +3154,66 @@
     }
   }
 
+  async function createClientOnboardingLink(clientId, lang = "en") {
+    const client = memoryClients.find((c) => c.id === clientId);
+    if (!client) return null;
+    const cleanLang = lang === "vi" ? "vi" : "en";
+    const tok = String(client.onboardingToken || "").trim() || generateClientReportToken();
+    const gSitesDefault = "https://sites.google.com/view/simplemarketing-cngngknailsalo/full-page-embed";
+
+    let onboardingUrl = "";
+    const path = window.location.pathname || "";
+    const origin = window.location.protocol.startsWith("http") ? window.location.origin : "";
+    if (origin && (path.includes("/ops/") || path.endsWith("/ops"))) {
+      const baseCrm = path.replace(/\/ops(?:\/.*)?$/, "");
+      onboardingUrl = origin + baseCrm + "/onboarding.php?k=" + encodeURIComponent(tok) + "&lang=" + cleanLang;
+    } else if (activeServerBase && /^https?:\/\//i.test(activeServerBase) && activeApiType === "php") {
+      const cleanBase = activeServerBase.replace(/\/(ops|sale)\/?$/i, "").replace(/\/+$/, "");
+      onboardingUrl = cleanBase + "/onboarding.php?k=" + encodeURIComponent(tok) + "&lang=" + cleanLang;
+    } else {
+      onboardingUrl = "https://simplemarketingus.com/crm/onboarding.php?k=" + encodeURIComponent(tok) + "&lang=" + cleanLang;
+    }
+
+    if (activeApiType === "php" || path.includes("/ops")) {
+      try {
+        const res = await fetch("api.php?action=salon_onboarding", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            token: tok,
+            opsClientId: client.id,
+            leadId: client.external_lead_id || "",
+            salonName: client.salonName || "",
+            ownerName: client.ownerName || "",
+            phone: client.mobilePhone || client.phone || "",
+            salonPhone: client.salonPhone || "",
+            email: client.email || "",
+            address: client.address || "",
+            stateCode: client.stateCode || "CA",
+            googleMapsUrl: (client.vault && client.vault.googleMapsUrl) || "",
+            packageName: client.packageName || "",
+            includesPos: Boolean(client.hasHardware),
+            defaultLang: cleanLang,
+            googleSitesUrl: gSitesDefault,
+            salesRep: client.salesRep || "Setup Team"
+          })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.ok && data.onboardingUrl) onboardingUrl = data.onboardingUrl;
+        }
+      } catch (_) {}
+    }
+
+    const nextVault = Object.assign({}, client.vault || {}, { onboardingFormUrl: onboardingUrl });
+    await updateClient(
+      client.id,
+      { onboardingToken: tok, vault: nextVault },
+      { author: "Setup", text: "📋 Đã tạo Link Form Setup 1-Chạm (simplemarketingus.com): " + onboardingUrl }
+    );
+    return { token: tok, url: onboardingUrl };
+  }
+
   window.FulfillmentDataService = {
     init,
     subscribe,
@@ -3196,6 +3260,7 @@
     buildClientReportUrl,
     ensureClientReportToken,
     openClientReportPreview,
+    createClientOnboardingLink,
     runAutoSaveNow,
     getAutoSaveState,
     registerDraftAutoSave,

@@ -163,6 +163,13 @@ $delivs     = is_array($proposal['deliverables'] ?? null) ? $proposal['deliverab
         <?php if (!empty($proposal['signatureDataUrl'])): ?>
           <div style="margin-top:12px;"><img src="<?php echo pEsc($proposal['signatureDataUrl']); ?>" alt="Signature" style="max-height:90px;background:#fff;border:1px solid #A7F3D0;border-radius:8px;padding:4px;" /></div>
         <?php endif; ?>
+        <?php if (!empty($proposal['onboardingToken'])): ?>
+          <div style="margin-top:16px;">
+            <a href="./onboarding.php?k=<?php echo pEsc(rawurlencode((string)$proposal['onboardingToken'])); ?>&amp;lang=<?php echo pEsc($lang); ?>" style="display:inline-block;padding:12px 22px;border-radius:10px;background:#0B2A24;color:#fff;text-decoration:none;font-weight:800;font-size:14.5px;box-shadow:0 6px 16px rgba(11,42,36,0.22);">
+              📋 <?php echo $isEn ? 'Next Step: Complete Your Setup Form (5 mins) →' : 'Bước tiếp theo: Điền Phiếu Thông Tin Setup (5 phút) →'; ?>
+            </a>
+          </div>
+        <?php endif; ?>
       </div>
     <?php else: ?>
       <div class="card" id="acceptFormCard">

@@ -642,6 +642,33 @@ function simplecrmFindProposalByToken($dataDir, $token) {
     return (isset($map[$tok]) && is_array($map[$tok])) ? $map[$tok] : null;
 }
 
+function simplecrmSaveOnboarding($dataDir, $onbObj) {
+    $file = $dataDir . DIRECTORY_SEPARATOR . 'salon-onboarding.json';
+    $map = simplecrmReadJsonMapFile($file);
+    $tok = !empty($onbObj['token']) ? preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$onbObj['token']) : bin2hex(random_bytes(12));
+    if (strlen($tok) < 10) $tok = bin2hex(random_bytes(12));
+    $onbObj['token'] = $tok;
+    $onbObj['updatedAt'] = gmdate('c');
+    if (empty($onbObj['createdAt'])) $onbObj['createdAt'] = gmdate('c');
+    if (empty($onbObj['status'])) $onbObj['status'] = 'pending';
+    if (empty($onbObj['googleSitesUrl'])) {
+        $onbObj['googleSitesUrl'] = 'https://sites.google.com/view/simplemarketing-cngngknailsalo/full-page-embed';
+    }
+    $map[$tok] = $onbObj;
+    if (count($map) > 500) {
+        $map = array_slice($map, -500, null, true);
+    }
+    simplecrmWriteJsonMapFile($file, $map);
+    return $onbObj;
+}
+
+function simplecrmFindOnboardingByToken($dataDir, $token) {
+    $tok = preg_replace('/[^a-zA-Z0-9_-]/', '', trim((string)$token));
+    if (strlen($tok) < 10) return null;
+    $map = simplecrmReadJsonMapFile($dataDir . DIRECTORY_SEPARATOR . 'salon-onboarding.json');
+    return (isset($map[$tok]) && is_array($map[$tok])) ? $map[$tok] : null;
+}
+
 // ==================== 2. MULTI-USER RBAC (ADMIN / SALE / OPS) ====================
 function simplecrmPinHash($pin) {
     return hash('sha256', 'simplecrm_pin_v1:' . trim((string)$pin));

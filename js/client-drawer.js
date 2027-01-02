@@ -386,6 +386,15 @@ window.CRMUI.runJSXModule(String.raw`
       );
     };
 
+    const handleCreateOnboardingLink = async () => {
+      if (!DataService.createClientOnboardingLink) return;
+      const res = await DataService.createClientOnboardingLink(client.id, client.preferredLanguage === "Tiếng Việt" ? "vi" : "en");
+      if (res && res.url) {
+        await copyTextToClipboard(res.url);
+        showToast("📋 Đã tạo & copy Link Form Setup 1-Chạm (simplemarketingus.com) vào Vault!", "success");
+      }
+    };
+
     const handleRegenerateClientReportLink = async () => {
       await DataService.ensureClientReportToken(client.id, true);
       showToast("🔄 Đã tạo mã Link Báo Cáo mới (Link cũ đã tự động vô hiệu hóa)!", "info");
@@ -970,15 +979,25 @@ window.CRMUI.runJSXModule(String.raw`
 
                 {/* Ngăn liên kết 1 chạm (Client Vault) */}
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-card">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <h3 className="text-base font-black text-slate-900">🔐 Ngăn Liên Kết 1 Chạm (Client Vault)</h3>
-                    <button
-                      type="button"
-                      onClick={() => (editingVault ? handleSaveVault() : setEditingVault(true))}
-                      className="text-[13.5px] font-extrabold px-3 py-1 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200"
-                    >
-                      {editingVault ? "💾 Lưu liên kết" : "✏️ Gắn / Sửa Link"}
-                    </button>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={handleCreateOnboardingLink}
+                        className="text-[13px] font-extrabold px-3 py-1 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200"
+                        title="Tạo & copy Link Form Setup 1-Chạm trên simplemarketingus.com (tự đồng bộ ngược vào hồ sơ tiệm khi khách điền xong)"
+                      >
+                        ✨ Tạo &amp; Copy Link Form Setup
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => (editingVault ? handleSaveVault() : setEditingVault(true))}
+                        className="text-[13.5px] font-extrabold px-3 py-1 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200"
+                      >
+                        {editingVault ? "💾 Lưu liên kết" : "✏️ Gắn / Sửa Link"}
+                      </button>
+                    </div>
                   </div>
 
                   {editingVault ? (
@@ -1034,6 +1053,53 @@ window.CRMUI.runJSXModule(String.raw`
                           </button>
                         );
                       })}
+                    </div>
+                  )}
+
+                  {/* Thông tin & Ảnh chủ tiệm đã tự điền qua Form Setup Online */}
+                  {(client.onboardingSubmittedAt || (client.vault && Array.isArray(client.vault.onboardingUploads) && client.vault.onboardingUploads.length > 0)) && (
+                    <div className="p-3 rounded-xl bg-emerald-50/80 border border-emerald-200 space-y-2">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-[13.5px] font-extrabold text-emerald-900">
+                          📋✅ Chủ tiệm đã nộp Form Setup Online
+                        </span>
+                        {client.onboardingSubmittedAt && (
+                          <span className="text-[12px] font-bold text-emerald-700">
+                            {formatDateTimeVN(client.onboardingSubmittedAt)}
+                          </span>
+                        )}
+                      </div>
+                      {client.onboardingSubmission && (
+                        <div className="text-[13px] text-emerald-950 space-y-1">
+                          {client.onboardingSubmission.businessHours && (
+                            <div>🕒 <strong>Giờ mở cửa:</strong> {client.onboardingSubmission.businessHours}</div>
+                          )}
+                          {client.onboardingSubmission.socialLinks && (
+                            <div>📱 <strong>Social / Booking:</strong> {client.onboardingSubmission.socialLinks}</div>
+                          )}
+                          {client.onboardingSubmission.needsPosShipping && client.onboardingSubmission.posShippingAddress && (
+                            <div>📦 <strong>Địa chỉ giao POS:</strong> {client.onboardingSubmission.posShippingAddress} {client.onboardingSubmission.stationCount ? ("(" + client.onboardingSubmission.stationCount + ")") : ""}</div>
+                          )}
+                          {client.onboardingSubmission.specialNotes && (
+                            <div>📝 <strong>Ghi chú của chủ tiệm:</strong> {client.onboardingSubmission.specialNotes}</div>
+                          )}
+                        </div>
+                      )}
+                      {client.vault && Array.isArray(client.vault.onboardingUploads) && client.vault.onboardingUploads.length > 0 && (
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          {client.vault.onboardingUploads.map((up, idx) => (
+                            <a
+                              key={idx}
+                              href={up.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-100 border border-emerald-300 text-[12.5px] font-bold text-emerald-900"
+                            >
+                              🖼️ {up.name || ("Ảnh #" + (idx + 1))} ↗
+                            </a>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
 
