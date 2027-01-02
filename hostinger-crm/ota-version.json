@@ -1,5 +1,5 @@
 {
-    "buildId":  "20270102-113455",
-    "updatedAt":  "2027-01-02T11:34:55.5734150+07:00",
-    "notes":  "Tự động sắp xếp SĐT trong Kho Data Mới ưu tiên theo Giờ Vàng Mỹ (9:30–11:30 AM \u0026 2:00–5:00 PM) + Tự xoay theo giờ thực"
+    "buildId":  "20270102-114231",
+    "updatedAt":  "2027-01-02T11:42:31.4421100+07:00",
+    "notes":  "Thêm Post-Call Macro 1-Chạm (Call Drawer + Focus Power Dialer Alt+1..5 + Trình tùy chỉnh Macro)"
 }
